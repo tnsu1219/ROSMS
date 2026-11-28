@@ -1,16 +1,35 @@
 # Supabase setup
 
-1. Make sure the project URL in `frontend/.env.local` is the same Supabase project whose
-   SQL Editor you are using. Run the migrations in
-   `database/migrations` in filename order:
+1. Make sure `VITE_SUPABASE_URL` in `frontend/.env.local` points to the same
+   Supabase project whose SQL Editor you are using. For a new project, apply
+   every migration in `database/migrations/` in filename order:
    `202611170001_initial_schema.sql`,
    `202611180001_inventory_foundations.sql`,
    `202611180002_admin_bootstrap.sql`,
    `202611200001_team_invitations.sql`,
    `202611200002_product_catalog_details.sql`, and
-   `202611210001_customer_accounts_and_orders.sql` (or use the Supabase CLI to
-   apply migrations). Apply the customer migration before running the updated
-   frontend: it adds customer accounts, purchase history, and customer orders.
+   `202611210001_customer_accounts_and_orders.sql`,
+   `202611260001_payment_methods.sql`,
+   `202611260002_customer_signup_repair.sql`,
+   `202611270001_staff_invitation_trigger_lockdown.sql`, followed by
+   `202611270002_manual_customer_payment_review.sql`, followed by
+   `202611280001_customer_profile_repair.sql`, followed by
+   `202611280002_customer_portal_profile.sql`, followed by
+   `202611280003_customer_portal_store_details.sql`.
+   For an existing project, apply only migrations that have not already run;
+   do not rerun earlier migrations blindly. Apply migrations to the project
+   used by both the frontend and Edge Function. The
+   `202611270001_staff_invitation_trigger_lockdown.sql` migration repairs the
+   Auth trigger used by staff creation.
+   The manual customer payment migration lets administrators configure
+   organization-level Telebirr and CBE Birr receiving accounts in the app's
+   Settings page. Customers can submit transfer references, and branch staff
+   must verify them before a transfer order can be completed. This is manual
+   verification, not a live payment gateway integration.
+   The files are in `database/migrations/`, not the Supabase CLI's default
+   migration folder. In the dashboard SQL Editor, open each missing file and
+   run its full contents in filename order. Deploying the Edge Function does
+   not apply database migrations.
    The base migration safely fills in missing workspace columns
    for an existing `public.profiles` table and retains its user rows. Profiles
    that are not already linked to a valid organization and branch are assigned
@@ -23,6 +42,10 @@
 2. In **Project Settings → API**, copy the Project URL and the publishable key.
    Copy `frontend/.env.example` to `frontend/.env.local` and set `VITE_SUPABASE_URL` and
    `VITE_SUPABASE_PUBLISHABLE_KEY`.
+   The browser app connects through Supabase's HTTPS Auth and Data APIs. Do not
+   use the PostgreSQL connection string or database password from the **Connect**
+   panel in frontend configuration; the IPv4 add-on is only relevant to direct
+   PostgreSQL clients, not this app.
 3. Keep Supabase email/password authentication enabled. Set the site URL and
    allowed redirect URLs for your local and deployed app in **Authentication →
    URL Configuration**.
@@ -30,41 +53,109 @@
    the application header. English and Amharic are supported, and the browser
    remembers the selected language. Dates, numbers, and currency displays use
    the selected language's regional formatting and the organization's currency.
-4. Run `cd frontend && npm install && npm run dev`. If there are no existing profiles, in Supabase Dashboard
-   open **Authentication → Users → Add user** and create the initial
-   administrator with the email and password you want to use. Confirm the
-   email if prompted. The database trigger creates the organization, admin
-   profile, and first branch. If you already had a profile, sign in with that
+4. Run `cd frontend && npm install && npm run dev`. If there are no existing
+   profiles, in Supabase Dashboard open **Authentication → Users → Add user**
+   and create the initial administrator with the email and password you want
+   to use. The database trigger creates the organization, admin profile, and
+   first branch. The pre-login handler confirms the account from that profile
+   on first sign-in if needed. If you already had a profile, sign in with that
    existing account instead.
-5. Deploy `backend/supabase/functions/team-members/index.ts` as the `team-members`
-   Edge Function. Keep gateway JWT verification disabled as configured in
-   `backend/supabase/config.toml` so unauthenticated CORS preflight requests can reach
-   the function; it independently validates each bearer token with Supabase
-   Auth and checks the caller's administrator profile. Configure
-   `SUPABASE_SERVICE_ROLE_KEY` as an Edge Function secret (never as a `VITE_`
-   variable), then deploy the function. For example, with the Supabase CLI
-   linked to this project, run `supabase functions deploy team-members` and
-   `supabase secrets set "SUPABASE_SERVICE_ROLE_KEY=YOUR_SERVICE_ROLE_KEY"`,
-   replacing the placeholder with the service-role key from Project Settings →
-   API.
-   The function validates the caller's session and administrator profile before
-   inviting, assigning, editing, removing, or listing team members. Select an
-   active branch before inviting a non-admin user. The database invitation
-   trigger accepts new profiles only from its private, one-use invite queue.
-   The invited user receives a secure email, chooses their own password in the
-   app, and signs in to a workspace scoped to their assigned branch. Admins can
-   view all branches; other roles are restricted to their assigned branch.
-   The product catalog migration adds the secure product-creation RPC used by
-   the admin form. It can generate a SKU when one is not supplied and saves
-   device details and opening inventory for the selected branch together.
-   The customer accounts migration adds public customer signup and login, a
-   customer portal for catalog browsing, purchase history, and branch order
-   requests. Customers select a business during signup and choose an active
-   branch when requesting an order. Orders remain requests until branch staff
-   confirms availability; inventory is not reserved, and payment is handled
-   offline when staff completes the order in the POS. The resulting sale is
-   linked to the customer's purchase history and stock is deducted using the
-   normal sale workflow.
+5. Deploy `backend/supabase/functions/team-members/index.ts` as the
+   `team-members` Edge Function. Keep gateway JWT verification disabled as
+   configured in `backend/supabase/config.toml`; team-management actions validate
+   the bearer token and administrator profile themselves. Public customer
+   signup validates the selected store and creates a confirmed Auth account.
+   The `202611280002_customer_portal_profile.sql` migration repairs or creates
+   the signed-in customer's profile directly in the database. The
+   `202611280003_customer_portal_store_details.sql` migration returns that
+   profile and its store details through one secured RPC, without depending on
+   a separate organization lookup. Neither migration requires email
+   verification or a particular Edge Function version.
+   The pre-login `confirm-login` action only confirms an Auth user linked to an
+   existing staff profile or customer record. From the repository root in
+   PowerShell, link the same project and deploy:
+
+   ```powershell
+   cd backend
+   npx supabase@latest login
+   npx supabase@latest link --project-ref YOUR_PROJECT_REF
+   npx supabase@latest secrets set SUPABASE_SERVICE_ROLE_KEY=YOUR_SERVICE_ROLE_KEY --project-ref YOUR_PROJECT_REF
+   npx supabase@latest functions deploy team-members --project-ref YOUR_PROJECT_REF
+   ```
+
+   Set the service-role key only as a Supabase Edge Function secret. Never put
+   it in frontend code or a `VITE_` variable. In **Add User**, an administrator
+   sets the staff member's initial password and active branch. The function
+   creates the Auth account using a one-use invitation token. The database
+   trigger creates the profile; the function verifies it and creates it only
+   when upgrading from a trigger version that leaves profile creation to the
+   function. Staff accounts are created with their email pre-confirmed in
+   Supabase Auth (`email_confirm: true`), so they can sign in immediately with
+   the assigned email and password. Customer signup also pre-confirms the
+   account and signs the customer in immediately. Existing staff or customer
+   accounts linked to their database profile are auto-confirmed on their next
+   sign-in attempt. Email verification links are not required for either flow;
+   the password is still required. No global Supabase email-confirmation
+   setting change is needed.
+
+6. If Add User reports **“Database error creating new user”** or an Auth
+   database-trigger failure, repair the database and function in the same
+   Supabase project:
+   - Compare **Project Settings → API → Project URL** with `VITE_SUPABASE_URL`.
+     They must have the same project reference (the subdomain before
+     `.supabase.co`).
+   - In that project's SQL Editor, apply any missing migrations in filename
+     order through `202611270001_staff_invitation_trigger_lockdown.sql`.
+     Do not drop users or profiles, and do not rerun earlier migrations that
+     have already been applied.
+   - Verify the database trigger using this SQL Editor query. All three columns
+     should be `true`:
+
+     ```sql
+     select
+       to_regclass('public.team_invites') is not null as team_invites_table_exists,
+       position(
+         'team_invite_token' in
+         pg_get_functiondef('public.handle_new_user()'::regprocedure)
+       ) > 0 as trigger_checks_invite_token,
+       exists (
+         select 1
+         from pg_catalog.pg_trigger
+         where tgrelid = 'auth.users'::regclass
+           and not tgisinternal
+           and tgfoid = 'public.handle_new_user()'::regprocedure
+       ) as auth_user_trigger_is_installed;
+     ```
+
+   - From the repository root in PowerShell, authenticate if needed, link the
+     CLI to that exact project, and deploy the current function:
+
+     ```powershell
+     cd backend
+     npx supabase@latest login
+     npx supabase@latest link --project-ref YOUR_PROJECT_REF
+     npx supabase@latest functions deploy team-members --project-ref YOUR_PROJECT_REF
+     ```
+
+     `YOUR_PROJECT_REF` is the subdomain from the Project URL. Ensure the
+     `SUPABASE_SERVICE_ROLE_KEY` Edge Function secret is set as described in
+     step 5; never place it in frontend configuration.
+   - Retry Add User. If it still fails, inspect **Edge Functions →
+     team-members → Logs** and **Authentication → Logs** in this same project.
+     The detailed error there identifies which deployed component still
+     disagrees. The message shown by the app is not proof that local code has
+     been deployed.
+
+cThe product catalog migration adds the secure product-creation RPC used by
+the admin form. It can generate a SKU when one is not supplied and saves device
+details and opening inventory for the selected branch together. The customer
+accounts migration adds public customer signup and login, a customer portal for
+catalog browsing, purchase history, and branch order requests. Customers select
+a business during signup and choose an active branch when requesting an order.
+Orders remain requests until branch staff confirms availability; inventory is
+not reserved, and payment is handled offline when staff completes the order in
+the POS. The resulting sale is linked to the customer's purchase history and
+stock is deducted using the normal sale workflow.
 
 The browser uses only the publishable (or legacy anon) key. Row Level Security
 and database functions enforce organization and branch access; never put a

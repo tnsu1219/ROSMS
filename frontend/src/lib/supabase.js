@@ -7,7 +7,24 @@ const supabaseKey = (
   ""
 ).trim();
 
-export const isSupabaseConfigured = Boolean(supabaseUrl && supabaseKey);
+let supabaseUrlIsValid = false;
+if (supabaseUrl) {
+  try {
+    const parsedUrl = new URL(supabaseUrl);
+    supabaseUrlIsValid = ["http:", "https:"].includes(parsedUrl.protocol) && Boolean(parsedUrl.hostname);
+  } catch {
+    supabaseUrlIsValid = false;
+  }
+}
+
+export const supabaseConfigError = !supabaseUrl
+  ? "VITE_SUPABASE_URL is missing."
+  : !supabaseUrlIsValid
+    ? "VITE_SUPABASE_URL must be a complete URL such as https://your-project.supabase.co."
+    : !supabaseKey
+      ? "VITE_SUPABASE_PUBLISHABLE_KEY is missing."
+      : "";
+export const isSupabaseConfigured = !supabaseConfigError;
 export const supabase = isSupabaseConfigured
   ? createClient(supabaseUrl, supabaseKey, {
       auth: {

@@ -5,8 +5,43 @@ function unwrap(result) {
   return result.data;
 }
 
+function isMissingPaymentMethodError(error) {
+  return /payment_method.*(does not exist|could not find|schema cache)|column .*payment_method/i.test(
+    `${error?.message || ""} ${error?.details || ""} ${error?.hint || ""}`,
+  );
+}
+
+async function listCustomerOrders(columns, filters = {}) {
+  const applyFilters = (query) => {
+    if (filters.customerId) query = query.eq("customer_id", filters.customerId);
+    return query.order("created_at", { ascending: false }).limit(filters.limit || 200);
+  };
+
+  const first = await applyFilters(
+    supabase.from("customer_orders").select(columns),
+  );
+  if (!first.error || !isMissingPaymentMethodError(first.error)) return first;
+
+  return applyFilters(
+    supabase.from("customer_orders").select(
+      "id, customer_id, branch_id, status, note, subtotal, tax, total, sales_id, created_at",
+    ),
+  );
+}
+
 async function teamRequest(body) {
-  const { data, error } = await supabase.functions.invoke("team-members", { body });
+  const isPublicAction = ["confirm-login", "customer-signup"].includes(body.action);
+  let headers;
+  if (!isPublicAction) {
+    const { data: { session }, error: sessionError } = await supabase.auth.getSession();
+    if (sessionError) throw sessionError;
+    if (!session?.access_token) {
+      throw new Error("Your session has expired. Sign in again to manage team members.");
+    }
+    headers = { Authorization: `Bearer ${session.access_token}` };
+  }
+
+  const { data, error } = await supabase.functions.invoke("team-members", { body, headers });
   if (error) {
     if (error.context instanceof Response) {
       let details;
@@ -15,7 +50,19 @@ async function teamRequest(body) {
       } catch {
         throw error;
       }
-      if (typeof details?.error === "string") throw new Error(details.error);
+      if (typeof details?.error === "string") {
+        if (isPublicAction && /^Sign in to manage team members\.$/i.test(details.error)) {
+          throw new Error(
+            "Customer account flows are blocked by an outdated team-members Edge Function. Deploy the current function to the Supabase project configured in this app.",
+          );
+        }
+        if (/^Database error creating new user$/i.test(details.error)) {
+          throw new Error(
+            "The deployed team-members function or database trigger is out of date. Apply pending migrations through 202611270001_staff_invitation_trigger_lockdown.sql, then deploy the current team-members function to the same Supabase project.",
+          );
+        }
+        throw new Error(details.error);
+      }
     }
     throw error;
   }
@@ -97,30 +144,71 @@ export async function loadWorkspace(userId, requestedBranchId) {
   end.setHours(0, 0, 0, 0);
 
   const [organizationResult, productsResult, inventoryResult, salesResult, expensesResult, teamResult, customersResult, ordersResult] = await Promise.all([
-    supabase.from("organizations").select("name, tax_rate, currency").eq("id", profile.organization_id).single(),
+    supabase.from("organizations").select("name, tax_rate, currency, telebirr_account_name, telebirr_account_number, cbe_birr_account_name, cbe_birr_account_number").eq("id", profile.organization_id).single(),
     supabase.from("products").select("id, sku, name, category, price, cost, active, brand, model, color, storage_gb").eq("organization_id", profile.organization_id).eq("active", true).order("name"),
     supabase.from("inventory").select("branch_id, product_id, quantity, reorder_level").in("branch_id", branchIds),
-    supabase.from("sales").select("id, receipt_number, customer_name, payment_method, total, status, created_at, cashier_id, branch_id").in("branch_id", branchIds).order("created_at", { ascending: false }).limit(100),
+    supabase.from("sales").select("id, receipt_number, customer_name, payment_method, subtotal, total, cost_total, status, created_at, cashier_id, branch_id").in("branch_id", branchIds).order("created_at", { ascending: false }).limit(100),
     supabase.from("expenses").select("id, title, category, amount, incurred_on, created_at, created_by, branch_id").in("branch_id", branchIds).order("created_at", { ascending: false }).limit(100),
     loadTeamMembers(profile, userId),
     supabase.from("customers").select("id, name, email, phone").order("name").limit(1000),
-    supabase.from("customer_orders").select("id, customer_id, branch_id, status, note, subtotal, tax, total, sales_id, created_at").order("created_at", { ascending: false }).limit(200),
+    listCustomerOrders(
+      "id, customer_id, branch_id, status, note, subtotal, tax, total, sales_id, payment_method, payment_status, payment_reference, created_at",
+      { limit: 200 },
+    ),
   ]);
 
   const organization = unwrap(organizationResult);
   const inventory = unwrap(inventoryResult);
   const customers = unwrap(customersResult);
   const rawOrders = unwrap(ordersResult);
-  const orderItemResult = rawOrders.length
-    ? await supabase.from("customer_order_items")
-      .select("order_id, product_name, quantity, unit_price, line_total")
-      .in("order_id", rawOrders.map((order) => order.id))
-    : { data: [], error: null };
+  const rawSales = unwrap(salesResult);
+  const inventoryByBranchProduct = new Map(
+    inventory.map((row) => [`${row.branch_id}:${row.product_id}`, Number(row.quantity)]),
+  );
+  const saleBranchById = new Map(rawSales.map((sale) => [sale.id, sale.branch_id]));
+  const [orderItemResult, saleItemResult] = await Promise.all([
+    rawOrders.length
+      ? supabase.from("customer_order_items")
+        .select("order_id, product_name, quantity, unit_price, line_total")
+        .in("order_id", rawOrders.map((order) => order.id))
+      : Promise.resolve({ data: [], error: null }),
+    rawSales.length
+      ? supabase.from("sale_items")
+        .select("id, sale_id, product_id, quantity, unit_price, unit_cost, line_total, product:products(name, sku, category, brand, model, color, storage_gb)")
+        .in("sale_id", rawSales.map((sale) => sale.id))
+      : Promise.resolve({ data: [], error: null }),
+  ]);
   const itemsByOrder = new Map();
   unwrap(orderItemResult).forEach((item) => {
     const items = itemsByOrder.get(item.order_id) || [];
     items.push(item);
     itemsByOrder.set(item.order_id, items);
+  });
+  const itemsBySale = new Map();
+  unwrap(saleItemResult).forEach((item) => {
+    const relatedProduct = Array.isArray(item.product) ? item.product[0] : item.product;
+    const product = relatedProduct || {};
+    const saleBranchId = saleBranchById.get(item.sale_id);
+    const items = itemsBySale.get(item.sale_id) || [];
+    items.push({
+      id: item.id,
+      productId: item.product_id,
+      name: product.name || "Product",
+      sku: product.sku || "",
+      category: product.category || "General",
+      brand: product.brand || "",
+      model: product.model || "",
+      deviceColor: product.color || "",
+      storageGb: product.storage_gb,
+      image: categoryImages[product.category] || "📦",
+      color: categoryColors[product.category] || "blue",
+      quantity: Number(item.quantity),
+      unitPrice: Number(item.unit_price),
+      unitCost: Number(item.unit_cost),
+      lineTotal: Number(item.line_total),
+      currentStock: inventoryByBranchProduct.get(`${saleBranchId}:${item.product_id}`) ?? 0,
+    });
+    itemsBySale.set(item.sale_id, items);
   });
   const branchesById = new Map(branches.map((branch) => [branch.id, branch.name]));
   const customersById = new Map(customers.map((customer) => [customer.id, customer.name]));
@@ -176,16 +264,23 @@ export async function loadWorkspace(userId, requestedBranchId) {
 
   const team = teamResult.team;
   const teamById = new Map(team.map((member) => [member.id, member.full_name]));
-  const sales = unwrap(salesResult).map((sale) => ({
-    id: sale.receipt_number,
-    customer: sale.customer_name,
-    branch: namesByBranchId.get(sale.branch_id) || "Branch",
-    date: sale.created_at,
-    method: ({ cash: "Cash", card: "Card", mobile: "Mobile pay" })[sale.payment_method] || sale.payment_method,
-    amount: Number(sale.total),
-    status: sale.status === "completed" ? "Completed" : sale.status,
-    cashier: teamById.get(sale.cashier_id) || "Team member",
-  }));
+  const sales = rawSales.map((sale) => {
+    const items = itemsBySale.get(sale.id) || [];
+    return {
+      id: sale.receipt_number,
+      customer: sale.customer_name,
+      branch: namesByBranchId.get(sale.branch_id) || "Branch",
+      date: sale.created_at,
+      createdAt: sale.created_at,
+      method: ({ cash: "Cash", card: "Card", mobile: "Mobile pay", telebirr: "Telebirr", cbe: "CBE Birr" })[sale.payment_method] || sale.payment_method,
+      amount: Number(sale.total),
+      grossProfit: sale.status === "completed" ? Number(sale.subtotal) - Number(sale.cost_total) : 0,
+      status: sale.status === "completed" ? "Completed" : sale.status,
+      cashier: teamById.get(sale.cashier_id) || "Team member",
+      totalQuantity: items.reduce((total, item) => total + item.quantity, 0),
+      items,
+    };
+  });
   const expenses = unwrap(expensesResult).map((expense) => ({
     id: expense.id.slice(0, 8).toUpperCase(),
     customer: expense.title,
@@ -223,24 +318,154 @@ export async function loadWorkspace(userId, requestedBranchId) {
   };
 }
 
+export async function loadSalesRegister({ branchIds, branches, date }) {
+  if (!Array.isArray(branchIds) || branchIds.length === 0) {
+    throw new Error("Select an accessible branch to load the sales register.");
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "")) {
+    throw new Error("Choose a valid date for the sales register.");
+  }
+  const [year, month, day] = date.split("-").map(Number);
+  const start = new Date(year, month - 1, day);
+  if (start.getFullYear() !== year || start.getMonth() !== month - 1 || start.getDate() !== day) {
+    throw new Error("Choose a valid date for the sales register.");
+  }
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
+
+  const pageSize = 1000;
+  const rawSales = [];
+  for (let offset = 0; ; offset += pageSize) {
+    const batch = unwrap(await supabase.from("sales")
+      .select("id, receipt_number, customer_name, payment_method, subtotal, total, cost_total, status, created_at, cashier_id, branch_id")
+      .in("branch_id", branchIds)
+      .gte("created_at", start.toISOString())
+      .lt("created_at", end.toISOString())
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(offset, offset + pageSize - 1));
+    rawSales.push(...batch);
+    if (batch.length < pageSize) break;
+  }
+  if (rawSales.length === 0) return [];
+
+  const saleItems = [];
+  const saleIdBatchSize = 200;
+  for (let offset = 0; offset < rawSales.length; offset += saleIdBatchSize) {
+    const saleIds = rawSales.slice(offset, offset + saleIdBatchSize).map((sale) => sale.id);
+    saleItems.push(...unwrap(await supabase.from("sale_items")
+      .select("id, sale_id, product_id, quantity, unit_price, unit_cost, line_total, product:products(name, sku, category, brand, model, color, storage_gb)")
+      .in("sale_id", saleIds)));
+  }
+
+  const productIds = [...new Set(saleItems.map((item) => item.product_id))];
+  const inventoryRows = [];
+  for (let offset = 0; offset < productIds.length; offset += saleIdBatchSize) {
+    inventoryRows.push(...unwrap(await supabase.from("inventory")
+      .select("branch_id, product_id, quantity")
+      .in("branch_id", branchIds)
+      .in("product_id", productIds.slice(offset, offset + saleIdBatchSize))));
+  }
+
+  const branchNames = new Map(branches.map((branch) => [branch.id, branch.name]));
+  const inventoryByBranchProduct = new Map(
+    inventoryRows.map((row) => [`${row.branch_id}:${row.product_id}`, Number(row.quantity)]),
+  );
+  const saleBranchById = new Map(rawSales.map((sale) => [sale.id, sale.branch_id]));
+  const itemsBySale = new Map();
+  saleItems.forEach((item) => {
+    const relatedProduct = Array.isArray(item.product) ? item.product[0] : item.product;
+    const product = relatedProduct || {};
+    const items = itemsBySale.get(item.sale_id) || [];
+    items.push({
+      id: item.id,
+      productId: item.product_id,
+      name: product.name || "Product",
+      sku: product.sku || "",
+      category: product.category || "General",
+      brand: product.brand || "",
+      model: product.model || "",
+      deviceColor: product.color || "",
+      storageGb: product.storage_gb,
+      image: categoryImages[product.category] || "📦",
+      color: categoryColors[product.category] || "blue",
+      quantity: Number(item.quantity),
+      unitPrice: Number(item.unit_price),
+      unitCost: Number(item.unit_cost),
+      lineTotal: Number(item.line_total),
+      currentStock: inventoryByBranchProduct.get(`${saleBranchById.get(item.sale_id)}:${item.product_id}`) ?? 0,
+    });
+    itemsBySale.set(item.sale_id, items);
+  });
+
+  return rawSales.map((sale) => {
+    const items = itemsBySale.get(sale.id) || [];
+    return {
+      id: sale.receipt_number,
+      customer: sale.customer_name,
+      branch: branchNames.get(sale.branch_id) || "Branch",
+      date: sale.created_at,
+      createdAt: sale.created_at,
+      method: ({ cash: "Cash", card: "Card", mobile: "Mobile pay", telebirr: "Telebirr", cbe: "CBE Birr" })[sale.payment_method] || sale.payment_method,
+      amount: Number(sale.total),
+      grossProfit: sale.status === "completed" ? Number(sale.subtotal) - Number(sale.cost_total) : 0,
+      status: sale.status === "completed" ? "Completed" : sale.status,
+      cashierId: sale.cashier_id,
+      totalQuantity: items.reduce((total, item) => total + item.quantity, 0),
+      items,
+    };
+  });
+}
+
 export async function listCustomerSignupOrganizations() {
   return unwrap(await supabase.rpc("list_customer_signup_organizations"));
 }
 
-export async function loadCustomerPortal(userId) {
-  const customer = unwrap(await supabase.from("customers")
-    .select("id, organization_id, name, email, phone, address")
-    .eq("auth_user_id", userId)
-    .single());
-  const [organizationResult, branchesResult, productsResult, inventoryResult, ordersResult, salesResult] = await Promise.all([
-    supabase.from("organizations").select("id, name, currency, tax_rate").eq("id", customer.organization_id).single(),
+export async function createCustomerAccount({ fullName, email, password, phone, organizationId }) {
+  return teamRequest({
+    action: "customer-signup",
+    fullName,
+    email,
+    password,
+    phone,
+    organizationId,
+  });
+}
+
+export async function confirmUnverifiedAccount({ email }) {
+  return teamRequest({ action: "confirm-login", email });
+}
+
+export async function loadCustomerPortal() {
+  const { data: customerProfiles, error: customerProfileError } = await supabase.rpc("get_customer_portal_profile");
+  if (customerProfileError) throw customerProfileError;
+  const customer = customerProfiles?.[0];
+  if (!customer) {
+    throw new Error("The customer profile could not be loaded for this sign-in.");
+  }
+  if (!customer.organization_name || !customer.organization_currency) {
+    throw new Error("Apply database migration 202611280003_customer_portal_store_details.sql to the Supabase project configured in this app.");
+  }
+  const [branchesResult, productsResult, inventoryResult, ordersResult, salesResult] = await Promise.all([
     supabase.from("branches").select("id, name, address").eq("organization_id", customer.organization_id).eq("active", true).order("name"),
     supabase.from("products").select("id, sku, name, category, price, brand, model, color, storage_gb").eq("organization_id", customer.organization_id).eq("active", true).order("name"),
     supabase.from("inventory").select("branch_id, product_id, quantity").eq("organization_id", customer.organization_id),
-    supabase.from("customer_orders").select("id, branch_id, status, note, subtotal, tax, total, sales_id, created_at").eq("customer_id", customer.id).order("created_at", { ascending: false }).limit(100),
+    listCustomerOrders(
+      "id, customer_id, branch_id, status, note, subtotal, tax, total, sales_id, payment_method, payment_status, payment_reference, created_at",
+      { customerId: customer.id, limit: 100 },
+    ),
     supabase.from("sales").select("id, receipt_number, branch_id, customer_name, payment_method, subtotal, tax, total, status, created_at").eq("customer_id", customer.id).order("created_at", { ascending: false }).limit(100),
   ]);
-  const organization = unwrap(organizationResult);
+  const organization = {
+    id: customer.organization_id,
+    name: customer.organization_name,
+    currency: customer.organization_currency,
+    tax_rate: Number(customer.organization_tax_rate),
+    telebirr_account_name: customer.telebirr_account_name,
+    telebirr_account_number: customer.telebirr_account_number,
+    cbe_birr_account_name: customer.cbe_birr_account_name,
+    cbe_birr_account_number: customer.cbe_birr_account_number,
+  };
   const branches = unwrap(branchesResult);
   const inventory = unwrap(inventoryResult);
   const productRows = unwrap(productsResult);
@@ -318,11 +543,41 @@ export async function updateCustomerProfile({ customerId, name, phone, address }
   }).eq("id", customerId).select("id").single());
 }
 
-export async function createCustomerOrder({ branchId, items, note }) {
+export async function createCustomerOrder({ branchId, items, note, paymentMethod }) {
+  const parameters = {
+    p_branch_id: branchId,
+    p_items: items.map(({ id, quantity }) => ({ product_id: id, quantity })),
+    p_note: note || null,
+    p_payment_method: paymentMethod || "cash",
+  };
+  const withPaymentMethod = await supabase.rpc("create_customer_order", parameters);
+  if (!withPaymentMethod.error) return unwrap(withPaymentMethod);
+  const paymentError = `${withPaymentMethod.error.message || ""} ${withPaymentMethod.error.details || ""}`;
+  if (!/Could not find the function|function .*create_customer_order.*does not exist|p_payment_method/i.test(paymentError)) {
+    throw withPaymentMethod.error;
+  }
+  if (paymentMethod === "telebirr" || paymentMethod === "cbe") {
+    throw new Error("Apply the customer order payment migrations before accepting Telebirr or CBE Birr transfers.");
+  }
+
   return unwrap(await supabase.rpc("create_customer_order", {
     p_branch_id: branchId,
     p_items: items.map(({ id, quantity }) => ({ product_id: id, quantity })),
     p_note: note || null,
+  }));
+}
+
+export async function submitCustomerOrderPaymentReference({ orderId, reference }) {
+  return unwrap(await supabase.rpc("submit_customer_order_payment_reference", {
+    p_order_id: orderId,
+    p_reference: reference,
+  }));
+}
+
+export async function reviewCustomerOrderPayment({ orderId, approved }) {
+  return unwrap(await supabase.rpc("review_customer_order_payment", {
+    p_order_id: orderId,
+    p_approved: approved,
   }));
 }
 
@@ -389,11 +644,24 @@ export async function createBranch({ organizationId, name, address }) {
   }).select("id").single());
 }
 
-export async function updateOrganization({ organizationId, name, taxRate, currency }) {
+export async function updateOrganization({
+  organizationId,
+  name,
+  taxRate,
+  currency,
+  telebirrAccountName,
+  telebirrAccountNumber,
+  cbeBirrAccountName,
+  cbeBirrAccountNumber,
+}) {
   return unwrap(await supabase.from("organizations").update({
     name,
     tax_rate: taxRate,
     currency,
+    telebirr_account_name: telebirrAccountName || null,
+    telebirr_account_number: telebirrAccountNumber || null,
+    cbe_birr_account_name: cbeBirrAccountName || null,
+    cbe_birr_account_number: cbeBirrAccountNumber || null,
   }).eq("id", organizationId).select("id").single());
 }
 
