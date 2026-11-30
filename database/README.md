@@ -20,6 +20,7 @@ Apply these files in filename order in the Supabase SQL Editor or through the Su
 14. `202611300001_product_images.sql`
 15. `202611300002_sale_price_overrides.sql`
 16. `202611300003_quick_sale_products.sql`
+17. `202611300004_product_archive.sql`
 
 Apply the migrations in order to the same Supabase project used by the
 frontend. If **Add User** reports that Supabase could not create a staff
@@ -60,3 +61,7 @@ organization catalog with opening stock assigned to the selected branch, and
 the sale is recorded in the same transaction. If validation or sale recording
 fails, neither the product nor stock changes are saved. Apply this migration
 after `202611300002_sale_price_overrides.sql`.
+
+The product-archive migration gives administrators a secured way to remove a
+product from the active catalog without deleting it. Historical sales and
+inventory records remain intact, and archived products cannot be sold again.

@@ -241,6 +241,8 @@ tbody tr:last-child td { border-bottom: 0; }
 .product-sell-button, .pos-sell-button { align-items: center; background: #4f46e5; border: 0; border-radius: 6px; color: #fff; cursor: pointer; display: inline-flex; font: inherit; font-size: 10px; font-weight: 650; justify-content: center; min-height: 32px; padding: 0 10px; }
 .product-sell-button { margin-top: 9px; width: 100%; }
 .product-sell-button:disabled, .pos-sell-button:disabled { cursor: not-allowed; opacity: .48; }
+.product-archive-button { background: #fff7f6; border: 1px solid #f3d9d7; border-radius: 6px; color: #a64e4a; cursor: pointer; font: inherit; font-size: 10px; font-weight: 600; margin-top: 7px; min-height: 31px; width: 100%; }
+.product-archive-button:disabled { cursor: wait; opacity: .55; }
 .inventory-product-copy { display: grid; gap: 4px; }
 .inventory-product-copy small { color: #898b9c; font-size: 8px; }
 .branch-required-note { background: #f3f4ff; border: 1px solid #e1e3ff; border-radius: 7px; color: #5459a5; font-size: 10px; line-height: 1.45; margin: 14px 0 0; padding: 9px 10px; }
@@ -763,6 +765,15 @@ tbody tr:last-child td { border-bottom: 0; }
 .modal { border: 1px solid #e8ecf3; border-radius: 15px; box-shadow: 0 24px 80px #10182730; max-width: 500px; padding: 26px; }
 .product-modal { max-height: calc(100dvh - 40px); max-width: 640px; }
 .user-modal { max-width: 540px; }
+.sale-entry-modal { max-height: calc(100dvh - 40px); overflow-y: auto; }
+.sale-branch-label, .sale-product-stock-note, .sale-entry-total { align-items: center; background: #f7f8fc; border: 1px solid #e8ecf3; border-radius: 9px; display: flex; justify-content: space-between; margin-bottom: 15px; padding: 11px 13px; }
+.sale-branch-label span, .sale-product-stock-note span, .sale-entry-total span { color: #78849a; font-size: 11px; }
+.sale-branch-label strong, .sale-product-stock-note strong, .sale-entry-total strong { color: #26354d; font-size: 13px; }
+.sale-product-stock-note { flex-wrap: wrap; gap: 5px 12px; margin-top: -3px; }
+.sale-product-stock-note small { color: #8994a7; flex-basis: 100%; font-size: 10px; }
+.sale-entry-profit { color: #32835f; font-size: 11px; margin: -4px 0 15px; }
+.sale-entry-total { background: #f2f4ff; border-color: #e2e5ff; margin: 0; }
+.sale-entry-total strong { color: #4248be; font-size: 17px; }
 .modal-header { margin-bottom: 24px; }
 .modal-header h2 { color: #1d2940; font-size: 22px; letter-spacing: -.5px; margin-top: 7px; }
 .form-field { color: #445168; font-size: 12px; gap: 8px; margin-bottom: 16px; }
@@ -795,7 +806,22 @@ tbody tr:last-child td { border-bottom: 0; }
 .daily-register-date input { background: #fff; border: 1px solid #e4e5ed; border-radius: 6px; color: #46485b; font: inherit; min-height: 38px; padding: 0 10px; }
 .daily-register-metrics { margin: 0; }
 .daily-register-panel .app-error { margin: 0; }
+.daily-report-table .pagination { display: none; }
 .app-error { background: #fff4f3; border-color: #f4c8c4; border-radius: 10px; box-shadow: 0 2px 5px #17203307; color: #a23432; margin: 18px 40px 0; padding: 13px 16px; font-size: 12px; line-height: 1.55; }
+
+@media print {
+  .sidebar, .topbar, .page-heading .heading-actions, .field-search, .pagination, .toast, .app-error {
+    display: none !important;
+  }
+  .main-area { margin: 0 !important; padding: 0 !important; }
+  .page-content { gap: 12px !important; padding: 0 !important; }
+  .panel { break-inside: avoid; box-shadow: none !important; }
+  .daily-report-table .table-scroll { overflow: visible !important; }
+  .daily-report-table table { min-width: 0 !important; width: 100% !important; }
+  .daily-report-table th, .daily-report-table td { font-size: 8pt !important; padding: 5px !important; }
+  .sale-items-details > .sale-items-list { display: grid !important; }
+  .sale-items-details summary { display: none !important; }
+}
 
 .auth-shell {
   background:

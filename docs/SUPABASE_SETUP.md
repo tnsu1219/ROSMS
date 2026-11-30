@@ -18,7 +18,8 @@
    `202611280003_customer_portal_store_details.sql`, followed by
    `202611300001_product_images.sql`, followed by
    `202611300002_sale_price_overrides.sql`, followed by
-   `202611300003_quick_sale_products.sql`.
+   `202611300003_quick_sale_products.sql`, followed by
+   `202611300004_product_archive.sql`.
    For an existing project, apply only migrations that have not already run;
    do not rerun earlier migrations blindly. Apply migrations to the project
    used by both the frontend and Edge Function. The
@@ -42,6 +43,10 @@
    phone's specifications, cost, sold price, stock on hand, and quantity sold
    directly in the POS. Completing the sale creates the catalog product,
    updates branch stock, and records the sale atomically.
+   The product-archive migration gives administrators a secure option to
+   remove products from the active catalog without erasing their sales or
+   inventory history. The Reports page provides a selected-day phone count,
+   sale times, sellers, totals, and gross profit and can be printed.
    The files are in `database/migrations/`, not the Supabase CLI's default
    migration folder. In the dashboard SQL Editor, open each missing file and
    run its full contents in filename order. Deploying the Edge Function does

@@ -671,6 +671,19 @@ export async function createProduct({ organizationId, branchId, sku, name, categ
   return result.data;
 }
 
+export async function archiveProduct(productId) {
+  const result = await supabase.rpc("archive_product", {
+    p_product_id: productId,
+  });
+  if (result.error) {
+    if (/Could not find the function|archive_product.*schema cache/i.test(result.error.message || "")) {
+      throw new Error("Apply database migration 202611300004_product_archive.sql before removing products.");
+    }
+    throw result.error;
+  }
+  return result.data;
+}
+
 export async function updateProductImage({ organizationId, productId, imagePath: previousImagePath, imageFile }) {
   const imagePath = await uploadProductImage(organizationId, imageFile);
   const result = await supabase.from("products")
