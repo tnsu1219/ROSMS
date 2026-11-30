@@ -5,6 +5,54 @@ function unwrap(result) {
   return result.data;
 }
 
+function getProductImageUrl(imagePath) {
+  if (!imagePath) return null;
+  return supabase.storage.from("rodas-product-images").getPublicUrl(imagePath).data.publicUrl;
+}
+
+async function uploadProductImage(organizationId, imageFile) {
+  const extensionByType = {
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+  };
+  const extension = extensionByType[imageFile?.type];
+  if (!extension) {
+    throw new Error("Choose a JPG, PNG, or WebP product image.");
+  }
+  if (imageFile.size > 5 * 1024 * 1024) {
+    throw new Error("Product images must be 5 MB or smaller.");
+  }
+  if (!organizationId) {
+    throw new Error("The product image could not be linked to a store.");
+  }
+
+  const imagePath = `${organizationId}/${crypto.randomUUID()}.${extension}`;
+  const { error } = await supabase.storage
+    .from("rodas-product-images")
+    .upload(imagePath, imageFile, {
+      cacheControl: "31536000",
+      contentType: imageFile.type,
+      upsert: false,
+    });
+  if (error) {
+    if (/bucket not found/i.test(error.message || "")) {
+      throw new Error("Apply database migration 202611300001_product_images.sql before uploading product photos.");
+    }
+    throw error;
+  }
+  return imagePath;
+}
+
+async function removeUploadedProductImage(imagePath, operationError) {
+  const { error: cleanupError } = await supabase.storage
+    .from("rodas-product-images")
+    .remove([imagePath]);
+  if (cleanupError) {
+    throw new Error(`${operationError.message} The uploaded image could not be removed: ${cleanupError.message}`);
+  }
+}
+
 function isMissingPaymentMethodError(error) {
   return /payment_method.*(does not exist|could not find|schema cache)|column .*payment_method/i.test(
     `${error?.message || ""} ${error?.details || ""} ${error?.hint || ""}`,
@@ -145,7 +193,7 @@ export async function loadWorkspace(userId, requestedBranchId) {
 
   const [organizationResult, productsResult, inventoryResult, salesResult, expensesResult, teamResult, customersResult, ordersResult] = await Promise.all([
     supabase.from("organizations").select("name, tax_rate, currency, telebirr_account_name, telebirr_account_number, cbe_birr_account_name, cbe_birr_account_number").eq("id", profile.organization_id).single(),
-    supabase.from("products").select("id, sku, name, category, price, cost, active, brand, model, color, storage_gb").eq("organization_id", profile.organization_id).eq("active", true).order("name"),
+    supabase.from("products").select("id, sku, name, category, price, cost, active, brand, model, color, storage_gb, image_path").eq("organization_id", profile.organization_id).eq("active", true).order("name"),
     supabase.from("inventory").select("branch_id, product_id, quantity, reorder_level").in("branch_id", branchIds),
     supabase.from("sales").select("id, receipt_number, customer_name, payment_method, subtotal, total, cost_total, status, created_at, cashier_id, branch_id").in("branch_id", branchIds).order("created_at", { ascending: false }).limit(100),
     supabase.from("expenses").select("id, title, category, amount, incurred_on, created_at, created_by, branch_id").in("branch_id", branchIds).order("created_at", { ascending: false }).limit(100),
@@ -248,6 +296,8 @@ export async function loadWorkspace(userId, requestedBranchId) {
       cost: Number(product.cost),
       deviceColor: product.color,
       storageGb: product.storage_gb,
+      imagePath: product.image_path,
+      imageUrl: getProductImageUrl(product.image_path),
       stock,
       reorderLevel,
       branchStocks: stockRows.map((row) => ({
@@ -448,7 +498,7 @@ export async function loadCustomerPortal() {
   }
   const [branchesResult, productsResult, inventoryResult, ordersResult, salesResult] = await Promise.all([
     supabase.from("branches").select("id, name, address").eq("organization_id", customer.organization_id).eq("active", true).order("name"),
-    supabase.from("products").select("id, sku, name, category, price, brand, model, color, storage_gb").eq("organization_id", customer.organization_id).eq("active", true).order("name"),
+    supabase.from("products").select("id, sku, name, category, price, brand, model, color, storage_gb, image_path").eq("organization_id", customer.organization_id).eq("active", true).order("name"),
     supabase.from("inventory").select("branch_id, product_id, quantity").eq("organization_id", customer.organization_id),
     listCustomerOrders(
       "id, customer_id, branch_id, status, note, subtotal, tax, total, sales_id, payment_method, payment_status, payment_reference, created_at",
@@ -481,6 +531,8 @@ export async function loadCustomerPortal() {
     price: Number(product.price),
     storageGb: product.storage_gb,
     deviceColor: product.color,
+    imagePath: product.image_path,
+    imageUrl: getProductImageUrl(product.image_path),
     stock: stockByProduct.get(product.id) || 0,
     branchStocks: inventory
       .filter((row) => row.product_id === product.id)
@@ -589,8 +641,13 @@ export async function updateCustomerOrderStatus({ orderId, status, paymentMethod
   }));
 }
 
-export async function createProduct({ branchId, sku, name, category, price, cost, quantity, reorderLevel, brand, model, color, storageGb }) {
-  return unwrap(await supabase.rpc("create_product_with_details", {
+export async function createProduct({ organizationId, branchId, sku, name, category, price, cost, quantity, reorderLevel, brand, model, color, storageGb, imageFile }) {
+  let imagePath = null;
+  if (imageFile) {
+    imagePath = await uploadProductImage(organizationId, imageFile);
+  }
+
+  const result = await supabase.rpc("create_product_with_details", {
     p_branch_id: branchId,
     p_sku: sku,
     p_name: name,
@@ -603,7 +660,39 @@ export async function createProduct({ branchId, sku, name, category, price, cost
     p_model: model || null,
     p_color: color || null,
     p_storage_gb: storageGb ? Number(storageGb) : null,
-  }));
+    p_image_path: imagePath,
+  });
+  if (result.error) {
+    if (imagePath) {
+      await removeUploadedProductImage(imagePath, result.error);
+    }
+    throw result.error;
+  }
+  return result.data;
+}
+
+export async function updateProductImage({ organizationId, productId, imagePath: previousImagePath, imageFile }) {
+  const imagePath = await uploadProductImage(organizationId, imageFile);
+  const result = await supabase.from("products")
+    .update({ image_path: imagePath })
+    .eq("id", productId)
+    .eq("organization_id", organizationId)
+    .select("id")
+    .single();
+
+  if (result.error) {
+    await removeUploadedProductImage(imagePath, result.error);
+    throw result.error;
+  }
+
+  if (previousImagePath) {
+    const { error: cleanupError } = await supabase.storage
+      .from("rodas-product-images")
+      .remove([previousImagePath]);
+    return { cleanupError: cleanupError?.message || "" };
+  }
+
+  return { cleanupError: "" };
 }
 
 export async function adjustStock({ branchId, productId, quantityDelta, reorderLevel }) {
@@ -616,9 +705,57 @@ export async function adjustStock({ branchId, productId, quantityDelta, reorderL
 }
 
 export async function createSale({ branchId, items, paymentMethod, customerId, customerName }) {
+  const normalizeSoldPrice = ({ unitPrice, price }) => {
+    const rawUnitPrice = unitPrice ?? price;
+    const enteredPrice = Number(rawUnitPrice);
+    if (String(rawUnitPrice).trim() === "" || !Number.isFinite(enteredPrice) || enteredPrice < 0) {
+      throw new Error("Enter a valid sold price for every item.");
+    }
+    const roundedPrice = Math.round((enteredPrice + Number.EPSILON) * 100) / 100;
+    if (roundedPrice > 9999999999.99) throw new Error("The sold price exceeds the supported amount.");
+    return roundedPrice;
+  };
+  const saleItems = items.filter((item) => !item.isNewSaleProduct).map(({ id, quantity, unitPrice, price }) => ({
+    product_id: id,
+    quantity,
+    unit_price: normalizeSoldPrice({ unitPrice, price }),
+  }));
+  const newProducts = items.filter((item) => item.isNewSaleProduct).map((item) => {
+    const details = item.newProductDetails;
+    return {
+      name: details.name,
+      sku: details.sku || null,
+      brand: details.brand || null,
+      model: details.model || null,
+      color: details.color || null,
+      storage_gb: details.storageGb || null,
+      cost: details.cost,
+      quantity_on_hand: details.quantityOnHand,
+      quantity_sold: item.quantity,
+      unit_price: normalizeSoldPrice(item),
+      reorder_level: details.reorderLevel,
+    };
+  });
+  if (newProducts.length) {
+    const result = await supabase.rpc("create_sale_with_new_products", {
+      p_branch_id: branchId,
+      p_items: saleItems,
+      p_new_products: newProducts,
+      p_payment_method: paymentMethod,
+      p_customer_name: customerName || null,
+      p_customer_id: customerId || null,
+    });
+    if (result.error) {
+      if (/Could not find the function|create_sale_with_new_products.*schema cache/i.test(result.error.message || "")) {
+        throw new Error("Apply database migration 202611300003_quick_sale_products.sql before adding new phones during a sale.");
+      }
+      throw result.error;
+    }
+    return result.data;
+  }
   return unwrap(await supabase.rpc("create_sale", {
     p_branch_id: branchId,
-    p_items: items.map(({ id, quantity }) => ({ product_id: id, quantity })),
+    p_items: saleItems,
     p_payment_method: paymentMethod,
     p_customer_name: customerName || null,
     p_customer_id: customerId || null,

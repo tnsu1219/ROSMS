@@ -17,6 +17,9 @@ Apply these files in filename order in the Supabase SQL Editor or through the Su
 11. `202611280001_customer_profile_repair.sql`
 12. `202611280002_customer_portal_profile.sql`
 13. `202611280003_customer_portal_store_details.sql`
+14. `202611300001_product_images.sql`
+15. `202611300002_sale_price_overrides.sql`
+16. `202611300003_quick_sale_products.sql`
 
 Apply the migrations in order to the same Supabase project used by the
 frontend. If **Add User** reports that Supabase could not create a staff
@@ -36,3 +39,24 @@ link or create the signed-in customer's profile for the selected organization
 and return the profile and its store details directly to the portal. They do
 not require a verified email or a redeployment of the `team-members` Edge
 Function for customer profile repair.
+
+The product-image migration creates a public catalog-image bucket with
+organization-scoped upload, update, and delete policies for administrators and
+managers. Product images must be JPEG, PNG, or WebP and are limited to 5 MB.
+Public read access is intentional so customers can view catalog photos without
+exposing private storage or account data.
+
+The sale-price migration lets branch cashiers enter the actual sold price for
+each registered product in the POS. Inventory and product cost still come from
+the catalog, so each completed sale deducts branch stock and calculates its
+actual gross profit. The Sales page summarizes transactions, units, sales
+totals, and gross profit for the selected branch and date. Older callers that
+do not send a sold price continue to use the catalog price.
+
+The quick-sale-products migration adds an atomic POS action for cashiers,
+managers, and administrators to register a new phone with its specifications,
+cost, sold price, stock on hand, and quantity sold. The phone is added to the
+organization catalog with opening stock assigned to the selected branch, and
+the sale is recorded in the same transaction. If validation or sale recording
+fails, neither the product nor stock changes are saved. Apply this migration
+after `202611300002_sale_price_overrides.sql`.

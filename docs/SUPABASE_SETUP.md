@@ -15,7 +15,10 @@
    `202611270002_manual_customer_payment_review.sql`, followed by
    `202611280001_customer_profile_repair.sql`, followed by
    `202611280002_customer_portal_profile.sql`, followed by
-   `202611280003_customer_portal_store_details.sql`.
+   `202611280003_customer_portal_store_details.sql`, followed by
+   `202611300001_product_images.sql`, followed by
+   `202611300002_sale_price_overrides.sql`, followed by
+   `202611300003_quick_sale_products.sql`.
    For an existing project, apply only migrations that have not already run;
    do not rerun earlier migrations blindly. Apply migrations to the project
    used by both the frontend and Edge Function. The
@@ -26,6 +29,19 @@
    Settings page. Customers can submit transfer references, and branch staff
    must verify them before a transfer order can be completed. This is manual
    verification, not a live payment gateway integration.
+   The product-image migration creates the public `rodas-product-images`
+   bucket used for catalog photos. Product images are public so customer
+   browsers can display them; uploads, updates, and deletes are restricted to
+   administrators and managers in the owning organization. The app accepts
+   JPEG, PNG, and WebP files up to 5 MB.
+   The sale-price migration lets branch cashiers record the actual unit price
+   for each catalog item in the POS. The database continues to use catalog cost
+   and branch inventory to calculate gross profit and deduct stock, while the
+   Sales page summarizes results for the selected branch and date.
+   The quick-sale-products migration lets assigned branch sellers enter a new
+   phone's specifications, cost, sold price, stock on hand, and quantity sold
+   directly in the POS. Completing the sale creates the catalog product,
+   updates branch stock, and records the sale atomically.
    The files are in `database/migrations/`, not the Supabase CLI's default
    migration folder. In the dashboard SQL Editor, open each missing file and
    run its full contents in filename order. Deploying the Edge Function does
