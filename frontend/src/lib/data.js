@@ -304,6 +304,7 @@ export async function loadWorkspace(userId, requestedBranchId) {
         branchId: row.branch_id,
         branchName: namesByBranchId.get(row.branch_id) || "Branch",
         quantity: row.quantity,
+        reorderLevel: row.reorder_level,
       })),
       isLowStock: allBranches ? lowStockBranches.length > 0 : stock <= reorderLevel,
       lowStockBranches,
@@ -465,6 +466,51 @@ export async function loadSalesRegister({ branchIds, branches, date }) {
       items,
     };
   });
+}
+
+export async function loadBranchProductSales({ branchIds, start, end }) {
+  if (!Array.isArray(branchIds) || branchIds.length === 0) {
+    throw new Error("Select at least one branch to load product sales.");
+  }
+  const startTime = new Date(start);
+  const endTime = new Date(end);
+  if (Number.isNaN(startTime.getTime()) || Number.isNaN(endTime.getTime()) || endTime <= startTime) {
+    throw new Error("Choose a valid date range for product sales.");
+  }
+
+  const pageSize = 1000;
+  const rawSales = [];
+  for (let offset = 0; ; offset += pageSize) {
+    const batch = unwrap(await supabase.from("sales")
+      .select("id, branch_id")
+      .in("branch_id", branchIds)
+      .eq("status", "completed")
+      .gte("created_at", startTime.toISOString())
+      .lt("created_at", endTime.toISOString())
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true })
+      .range(offset, offset + pageSize - 1));
+    rawSales.push(...batch);
+    if (batch.length < pageSize) break;
+  }
+  if (rawSales.length === 0) return {};
+
+  const branchBySaleId = new Map(rawSales.map((sale) => [sale.id, sale.branch_id]));
+  const salesByBranchProduct = {};
+  const saleIdBatchSize = 200;
+  for (let offset = 0; offset < rawSales.length; offset += saleIdBatchSize) {
+    const saleIds = rawSales.slice(offset, offset + saleIdBatchSize).map((sale) => sale.id);
+    const items = unwrap(await supabase.from("sale_items")
+      .select("sale_id, product_id, quantity")
+      .in("sale_id", saleIds));
+    items.forEach((item) => {
+      const branchId = branchBySaleId.get(item.sale_id);
+      if (!branchId || !item.product_id) return;
+      const key = `${branchId}:${item.product_id}`;
+      salesByBranchProduct[key] = (salesByBranchProduct[key] || 0) + Number(item.quantity);
+    });
+  }
+  return salesByBranchProduct;
 }
 
 export async function listCustomerSignupOrganizations() {
@@ -684,6 +730,28 @@ export async function archiveProduct(productId) {
   return result.data;
 }
 
+export async function deleteProductPermanently(productId) {
+  const result = await supabase.rpc("delete_product_permanently", {
+    p_product_id: productId,
+  });
+  if (result.error) {
+    if (/Could not find the function|delete_product_permanently.*schema cache/i.test(result.error.message || "")) {
+      throw new Error("Apply database migration 202611300005_permanent_product_delete.sql before permanently deleting products.");
+    }
+    throw result.error;
+  }
+
+  if (!result.data) return { cleanupError: "" };
+  try {
+    const { error } = await supabase.storage
+      .from("rodas-product-images")
+      .remove([result.data]);
+    return { cleanupError: error?.message || "" };
+  } catch (cleanupError) {
+    return { cleanupError: cleanupError instanceof Error ? cleanupError.message : String(cleanupError) };
+  }
+}
+
 export async function updateProductImage({ organizationId, productId, imagePath: previousImagePath, imageFile }) {
   const imagePath = await uploadProductImage(organizationId, imageFile);
   const result = await supabase.from("products")
@@ -709,12 +777,19 @@ export async function updateProductImage({ organizationId, productId, imagePath:
 }
 
 export async function adjustStock({ branchId, productId, quantityDelta, reorderLevel }) {
-  return unwrap(await supabase.rpc("adjust_stock", {
+  const result = await supabase.rpc("adjust_stock", {
     p_branch_id: branchId,
     p_product_id: productId,
     p_quantity_delta: quantityDelta,
     p_reorder_level: reorderLevel,
-  }));
+  });
+  if (result.error) {
+    if (/Could not find the function|adjust_stock.*schema cache/i.test(result.error.message || "")) {
+      throw new Error("Apply database migrations 202611170001_initial_schema.sql and 202611180001_inventory_foundations.sql before adjusting inventory.");
+    }
+    throw result.error;
+  }
+  return result.data;
 }
 
 export async function createSale({ branchId, items, paymentMethod, customerId, customerName }) {

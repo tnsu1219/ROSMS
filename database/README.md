@@ -21,6 +21,7 @@ Apply these files in filename order in the Supabase SQL Editor or through the Su
 15. `202611300002_sale_price_overrides.sql`
 16. `202611300003_quick_sale_products.sql`
 17. `202611300004_product_archive.sql`
+18. `202611300005_permanent_product_delete.sql`
 
 Apply the migrations in order to the same Supabase project used by the
 frontend. If **Add User** reports that Supabase could not create a staff
@@ -65,3 +66,8 @@ after `202611300002_sale_price_overrides.sql`.
 The product-archive migration gives administrators a secured way to remove a
 product from the active catalog without deleting it. Historical sales and
 inventory records remain intact, and archived products cannot be sold again.
+
+The permanent-product-delete migration adds an administrator-only delete
+action for unused products. The database refuses permanent deletion if the
+product has stock or any sales, customer-order, stock-movement, transfer, or
+serial history; archive those products instead to preserve business records.

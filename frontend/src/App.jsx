@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, AlertTriangle, ArrowDownRight, ArrowUpRight, BarChart3, Bell, Boxes,
   Building2, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, CircleDollarSign,
@@ -10,8 +10,9 @@ import {
 import {
   adjustStock, archiveProduct, assignTeamMemberBranch, confirmUnverifiedAccount, createBranch,
   createCustomerAccount, createCustomerOrder, createExpense, createProduct, createSale,
+  deleteProductPermanently,
   inviteTeamMember, listCustomerSignupOrganizations,
-  loadCustomerPortal, loadSalesRegister, loadWorkspace, removeTeamMember, reviewCustomerOrderPayment,
+  loadBranchProductSales, loadCustomerPortal, loadSalesRegister, loadWorkspace, removeTeamMember, reviewCustomerOrderPayment,
   submitCustomerOrderPaymentReference, updateCustomerOrderStatus, updateProductImage,
   updateCustomerProfile, updateOrganization, updateTeamMember,
 } from "./lib/data";
@@ -717,7 +718,7 @@ function ProductPage({ products, customers, customerId, setCustomerId, branchId,
       <section className="panel catalog-panel">
         <div className="catalog-toolbar"><div className="tab-switch"><button className={activeTab === "catalog" ? "selected" : ""} onClick={() => setTab("catalog")}><Package size={16} />{t("Catalog")}</button>{canSell && <button className={activeTab === "pos" ? "selected" : ""} onClick={() => branchId !== "all" && setTab("pos")} disabled={branchId === "all"} title={branchId === "all" ? t("Select one branch to make a sale") : undefined}><ShoppingCart size={16} />{t("Point of sale")}</button>}</div><div className="catalog-controls"><label className="field-search"><Search size={16} /><input autoFocus={canSell && activeTab === "pos" && branchId !== "all"} aria-label={t(activeTab === "pos" ? "Search products to sell..." : "Search products...")} placeholder={t(activeTab === "pos" ? "Search products to sell..." : "Search products...")} value={search} onChange={(e) => setSearch(e.target.value)} /></label><select aria-label={t("Filter products")} value={filter} onChange={(e) => setFilter(e.target.value)}><option value="All products">{t("All products")}</option><option value="Low stock">{t("Low stock")}</option>{categories.map((category) => <option key={category} value={category}>{t(category)}</option>)}</select></div></div>
         <div className="category-chips">{["All products", "Low stock", ...categories].map((item) => <button className={filter === item ? "chip-active" : ""} key={item} onClick={() => setFilter(item)}>{t(item)}</button>)}</div>
-        {activeTab === "catalog" ? <div className="product-grid">{shown.map((product) => <article className="product-card" key={product.id}><div className={`product-card-image ${product.color}`}><ProductArtwork product={product} variant="catalog" />{canManageProducts && <label className="product-image-admin-button" title={t(product.imageUrl ? "Replace product photo" : "Add product photo")}><input type="file" accept="image/jpeg,image/png,image/webp" aria-label={t(product.imageUrl ? "Replace photo for {name}" : "Add photo for {name}", { name: product.name })} disabled={busy} onChange={(event) => { const imageFile = event.target.files?.[0]; event.target.value = ""; if (imageFile) onUpdateProductImage(product, imageFile); }} /><ImagePlus size={15} /><span>{t(product.imageUrl ? "Change photo" : "Add photo")}</span></label>}<button aria-label={t("Add {name} to cart", { name: product.name })} onClick={() => addToCart(product)} disabled={!canSell || branchId === "all" || !canAddProduct(product)} title={!canSell ? undefined : branchId === "all" ? t("Select one branch to make a sale") : undefined}><Plus size={17} /></button></div><div className="product-card-body"><span className="product-category">{t(productSubtitle(product))}</span><h3>{product.name}</h3><small className="product-sku">{product.sku} · {t(product.category)}</small><div className="product-card-footer"><strong>{formatMoney(product.price)}</strong><span className={product.stock <= product.reorderLevel ? "stock-warning" : ""}>{t("{count} in stock", { count: product.stock.toLocaleString(locale) })}</span></div>{canSell && <button type="button" className="product-sell-button" onClick={() => sellOne(product)} disabled={!canAddProduct(product)} title={branchId === "all" ? t("Select one branch to make a sale") : undefined}>{t("Sell one")}</button>}{canArchiveProducts && <button type="button" className="product-archive-button" onClick={() => onArchiveProduct(product)} disabled={busy}>{t("Remove from catalog")}</button>}{branchId === "all" && product.branchStocks?.length > 0 && <small className="product-branch-stock">{product.branchStocks.filter((branch) => branch.quantity > 0).map((branch) => `${branch.branchName}: ${branch.quantity.toLocaleString(locale)}`).join(" · ") || t("No stock assigned to a branch yet")}</small>}</div></article>)}</div> : <div className="pos-list">{shown.map((product) => <ProductTile key={product.id} product={product} onSellOne={sellOne} currency={currency} disabled={!canAddProduct(product)} />)}</div>}
+        {activeTab === "catalog" ? <div className="product-grid">{shown.map((product) => <article className="product-card" key={product.id}><div className={`product-card-image ${product.color}`}><ProductArtwork product={product} variant="catalog" />{canManageProducts && <label className="product-image-admin-button" title={t(product.imageUrl ? "Replace product photo" : "Add product photo")}><input type="file" accept="image/jpeg,image/png,image/webp" aria-label={t(product.imageUrl ? "Replace photo for {name}" : "Add photo for {name}", { name: product.name })} disabled={busy} onChange={(event) => { const imageFile = event.target.files?.[0]; event.target.value = ""; if (imageFile) onUpdateProductImage(product, imageFile); }} /><ImagePlus size={15} /><span>{t(product.imageUrl ? "Change photo" : "Add photo")}</span></label>}<button aria-label={t("Add {name} to cart", { name: product.name })} onClick={() => addToCart(product)} disabled={!canSell || branchId === "all" || !canAddProduct(product)} title={!canSell ? undefined : branchId === "all" ? t("Select one branch to make a sale") : undefined}><Plus size={17} /></button></div><div className="product-card-body"><span className="product-category">{t(productSubtitle(product))}</span><h3>{product.name}</h3><small className="product-sku">{product.sku} · {t(product.category)}</small><div className="product-card-footer"><strong>{formatMoney(product.price)}</strong><span className={product.stock <= product.reorderLevel ? "stock-warning" : ""}>{t("{count} in stock", { count: product.stock.toLocaleString(locale) })}</span></div>{canSell && <button type="button" className="product-sell-button" onClick={() => sellOne(product)} disabled={!canAddProduct(product)} title={branchId === "all" ? t("Select one branch to make a sale") : undefined}>{t("Sell one")}</button>}{canArchiveProducts && <button type="button" className="product-archive-button" onClick={() => onArchiveProduct(product)} disabled={busy} title={t("Archive product keeps sales history")}><Trash2 size={14} />{t("Archive product")}</button>}{branchId === "all" && product.branchStocks?.length > 0 && <small className="product-branch-stock">{product.branchStocks.filter((branch) => branch.quantity > 0).map((branch) => `${branch.branchName}: ${branch.quantity.toLocaleString(locale)}`).join(" · ") || t("No stock assigned to a branch yet")}</small>}</div></article>)}</div> : <div className="pos-list">{shown.map((product) => <ProductTile key={product.id} product={product} onSellOne={sellOne} currency={currency} disabled={!canAddProduct(product)} />)}</div>}
         {shown.length === 0 && <p className="empty-note">{t("No products match your search. Add your first product to get started.")}</p>}
       </section>
       {canSell && <aside className={`panel cart-panel${tab === "pos" ? " cart-panel-focus" : ""}`}><div className="cart-heading"><div><h2>{t("Current order")}</h2><p>{t(cart.length === 1 ? "1 item" : "{count} items", { count: cart.length })}</p></div><button className="icon-button" onClick={() => cart.forEach((item) => removeFromCart(item.id))} aria-label={t("Clear cart")}><Trash2 size={17} /></button></div>
@@ -751,16 +752,135 @@ function ProductPage({ products, customers, customerId, setCustomerId, branchId,
   </div>;
 }
 
-function InventoryPage({ products, onRestock, currency, canRestock }) {
+function InventoryPage({ products, branches, branchId, onBranchChange, onRestock, onDeleteProduct, currency, canRestock, isAdmin, busy }) {
   const { t, locale } = useLanguage();
   const [query, setQuery] = useState("");
+  const [stockFilter, setStockFilter] = useState("all");
+  const [monthlySales, setMonthlySales] = useState({});
+  const [monthlySalesLoading, setMonthlySalesLoading] = useState(false);
+  const [monthlySalesError, setMonthlySalesError] = useState("");
+  const previousBranchId = useRef(branchId === "all" ? branches[0]?.id || "" : branchId);
+  const branchIds = useMemo(() => branchId === "all"
+    ? branches.map((branch) => branch.id)
+    : branchId ? [branchId] : [], [branchId, branches]);
+  const showAllBranches = branchId === "all";
+  const stockAtBranch = (product, targetBranchId) => product.branchStocks?.find((stock) => stock.branchId === targetBranchId)?.quantity ?? 0;
+  const soldAtBranch = (product, targetBranchId) => monthlySales[`${targetBranchId}:${product.id}`] || 0;
+  useEffect(() => {
+    if (branchId !== "all" && branchId) previousBranchId.current = branchId;
+  }, [branchId]);
+  useEffect(() => {
+    let active = true;
+    if (!branchIds.length) {
+      setMonthlySales({});
+      setMonthlySalesLoading(false);
+      setMonthlySalesError("");
+      return undefined;
+    }
+    const now = new Date();
+    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
+    const nextMonthStart = new Date(now.getFullYear(), now.getMonth() + 1, 1).toISOString();
+    setMonthlySales({});
+    setMonthlySalesLoading(true);
+    setMonthlySalesError("");
+    loadBranchProductSales({ branchIds, start: monthStart, end: nextMonthStart })
+      .then((sales) => { if (active) setMonthlySales(sales); })
+      .catch((salesError) => { if (active) setMonthlySalesError(salesError.message || "Unable to load monthly product sales."); })
+      .finally(() => { if (active) setMonthlySalesLoading(false); });
+    return () => { active = false; };
+  }, [branchIds]);
   const lowStock = products.filter((product) => product.isLowStock ?? product.stock <= product.reorderLevel);
   const formatMoney = (value) => new Intl.NumberFormat(locale, { style: "currency", currency }).format(value);
   const stockValue = products.reduce((sum, product) => sum + product.stock * product.cost, 0);
-  const filtered = products.filter((product) => `${product.name} ${product.brand || ""} ${product.model || ""} ${product.deviceColor || ""} ${product.storageGb || ""} ${product.sku} ${product.category}`.toLowerCase().includes(query.toLowerCase()));
-  return <div className="page-content"><PageHeading eyebrow={t("STOCK CONTROL")} title={t("Inventory")} description={t("Monitor device and accessory stock at the selected branch.")} actions={canRestock && <Button icon={Plus} onClick={() => onRestock(products[0])} disabled={!products.length}>{t("Restock item")}</Button>} />
-    <section className="metrics-grid inventory-metrics"><MetricCard title={t("Stock units")} value={products.reduce((sum, product) => sum + product.stock, 0).toLocaleString(locale)} change={t("Live")} note={t("selected branch")} icon={Boxes} tone="blue" /><MetricCard title={t("Low stock items")} value={lowStock.length.toLocaleString(locale)} change={t("Live")} note={t("at reorder level")} icon={AlertTriangle} tone="amber" /><MetricCard title={t("Out of stock")} value={products.filter((product) => product.stock === 0).length.toLocaleString(locale)} change={t("Live")} note={t("needs attention")} icon={Package} tone="rose" /><MetricCard title={t("Stock value")} value={formatMoney(stockValue)} change={t("Live")} note={t("cost value")} icon={CircleDollarSign} tone="green" /></section>
-    <section className="panel table-panel inventory-table"><div className="panel-heading"><div><h2>{t("Stock overview")}</h2><p>{t("Inventory at the selected branch")}</p></div><div className="table-tools"><label className="field-search"><Search size={15} /><input aria-label={t("Search products")} placeholder={t("Search products")} value={query} onChange={(event) => setQuery(event.target.value)} /></label></div></div><div className="table-scroll"><table><thead><tr><th>{t("PRODUCT")}</th><th>{t("SKU")}</th><th>{t("CATEGORY")}</th><th>{t("IN STOCK")}</th><th>{t("REORDER LEVEL")}</th><th>{t("STATUS")}</th>{canRestock && <th>{t("ACTION")}</th>}</tr></thead><tbody>{filtered.map((product) => <tr key={product.id}><td><span className="customer-cell"><ProductArtwork product={product} variant="thumbnail" /><span className="inventory-product-copy"><strong>{product.name}</strong><small>{[product.brand, product.model, product.storageGb ? `${product.storageGb} GB` : null, product.deviceColor].filter(Boolean).join(" · ") || t("No model details")}</small></span></span></td><td>{product.sku}</td><td>{t(product.category)}</td><td className="strong-cell">{product.stock.toLocaleString(locale)}</td><td>{product.reorderLevel.toLocaleString(locale)}</td><td><span className={`status-pill ${product.stock <= product.reorderLevel ? "pending" : "completed"}`}><i />{t(product.stock <= product.reorderLevel ? "Low stock" : "In stock")}</span></td>{canRestock && <td><button className="text-button" onClick={() => onRestock(product)}>{t("Restock")} <ChevronRight size={14} /></button></td>}</tr>)}</tbody></table>{filtered.length === 0 && <p className="empty-note">{t("No products match your search.")}</p>}</div></section>
+  const totalStock = products.reduce((sum, product) => sum + product.stock, 0);
+  const totalSoldThisMonth = Object.values(monthlySales).reduce((sum, quantity) => sum + quantity, 0);
+  const selectedBranch = branches.find((branch) => branch.id === branchId);
+  const branchProducts = !showAllBranches && stockFilter === "in-stock"
+    ? products.filter((product) => stockAtBranch(product, branchId) > 0)
+    : products;
+  const filtered = branchProducts.filter((product) => `${product.name} ${product.brand || ""} ${product.model || ""} ${product.deviceColor || ""} ${product.storageGb || ""} ${product.sku} ${product.category}`.toLowerCase().includes(query.toLowerCase()));
+  const inventoryActions = <div className="inventory-heading-actions">
+    {isAdmin && branches.length > 1 && <Button variant="outline" icon={Building2} onClick={() => onBranchChange(showAllBranches ? previousBranchId.current || branches[0].id : "all")}>{t(showAllBranches ? "Back to selected branch" : "Back to all branches")}</Button>}
+    {canRestock && !showAllBranches && <Button icon={SlidersHorizontal} onClick={() => onRestock(null)} disabled={!products.length || busy}>{t("Adjust inventory")}</Button>}
+  </div>;
+  return <div className="page-content">
+    <PageHeading eyebrow={t("STOCK CONTROL")} title={t(showAllBranches ? "Inventory" : selectedBranch ? "{branch} branch inventory" : "Inventory", { branch: selectedBranch?.name })} description={t(showAllBranches ? "Compare each branch's live stock with products sold this month." : "Monitor device and accessory stock and monthly sales at the selected branch.")} actions={inventoryActions} />
+    <section className="metrics-grid inventory-metrics">
+      <MetricCard title={t("Stock units")} value={totalStock.toLocaleString(locale)} change={t("Live")} note={t(showAllBranches ? "across all branches" : "selected branch")} icon={Boxes} tone="blue" />
+      <MetricCard title={t("Units sold this month")} value={totalSoldThisMonth.toLocaleString(locale)} change={t("Current month")} note={t(showAllBranches ? "across all branches" : "selected branch")} icon={ShoppingCart} tone="violet" />
+      <MetricCard title={t("Low stock items")} value={lowStock.length.toLocaleString(locale)} change={t("Live")} note={t("at reorder level")} icon={AlertTriangle} tone="amber" />
+      <MetricCard title={t("Out of stock")} value={products.filter((product) => product.stock === 0).length.toLocaleString(locale)} change={t("Live")} note={t(showAllBranches ? "across all branches" : "selected branch")} icon={Package} tone="rose" />
+      <MetricCard title={t("Stock value")} value={formatMoney(stockValue)} change={t("Live")} note={t(showAllBranches ? "across all branches" : "cost value")} icon={CircleDollarSign} tone="green" />
+    </section>
+    {showAllBranches && <section className="panel inventory-branch-picker">
+      <div className="inventory-branch-picker-heading"><div><h2>{t("Choose a branch")}</h2><p>{t("Select a branch to view its full product inventory.")}</p></div></div>
+      <div className="inventory-branch-button-grid">
+        {branches.map((branch) => {
+          const branchStock = products.reduce((sum, product) => sum + stockAtBranch(product, branch.id), 0);
+          const branchSales = products.reduce((sum, product) => sum + soldAtBranch(product, branch.id), 0);
+          return <button type="button" className="inventory-branch-button" key={branch.id} aria-label={t("Open inventory for {branch}", { branch: branch.name })} onClick={() => { setStockFilter("in-stock"); onBranchChange(branch.id); }}>
+            <span className="inventory-branch-button-top"><span className="inventory-branch-button-icon"><Building2 size={18} /></span><strong>{branch.name}</strong><ChevronRight size={17} /></span>
+            <span className="inventory-branch-button-metrics"><span><small>{t("Stock units")}</small><strong>{branchStock.toLocaleString(locale)}</strong></span><span><small>{t("Sold this month")}</small><strong>{monthlySalesLoading || monthlySalesError ? "-" : branchSales.toLocaleString(locale)}</strong></span></span>
+            <small className="inventory-branch-button-foot">{t("Available products: {count}", { count: products.filter((product) => stockAtBranch(product, branch.id) > 0).length.toLocaleString(locale) })}</small>
+          </button>;
+        })}
+      </div>
+    </section>}
+    <section className="panel table-panel inventory-table">
+      <div className="panel-heading"><div><h2>{t(showAllBranches ? "Stock overview" : "{branch} products", { branch: selectedBranch?.name })}</h2><p>{t(showAllBranches ? "Current stock and units sold this month by branch." : stockFilter === "in-stock" ? "Products currently in stock at this branch." : "Inventory at the selected branch.")}</p></div><div className="inventory-table-tools">
+        {!showAllBranches && <div className="inventory-stock-filter" role="group" aria-label={t("Filter branch products")}>
+          <button type="button" className={stockFilter === "in-stock" ? "selected" : ""} onClick={() => setStockFilter("in-stock")}>{t("In-stock products")} <span>{products.filter((product) => stockAtBranch(product, branchId) > 0).length.toLocaleString(locale)}</span></button>
+          <button type="button" className={stockFilter === "all" ? "selected" : ""} onClick={() => setStockFilter("all")}>{t("All products")} <span>{products.length.toLocaleString(locale)}</span></button>
+        </div>}
+        <label className="field-search"><Search size={15} /><input aria-label={t("Search products")} placeholder={t("Search products")} value={query} onChange={(event) => setQuery(event.target.value)} /></label>
+      </div></div>
+      {monthlySalesError && <p className="app-error" role="alert">{t(monthlySalesError)}</p>}
+      {monthlySalesLoading && <p className="inventory-sales-loading">{t("Loading monthly product sales...")}</p>}
+      <div className="table-scroll"><table className={showAllBranches ? "inventory-all-branches-table" : ""}>
+        <thead>
+          <tr>
+            <th rowSpan={showAllBranches ? 2 : 1}>{t("PRODUCT")}</th><th rowSpan={showAllBranches ? 2 : 1}>{t("SKU")}</th><th rowSpan={showAllBranches ? 2 : 1}>{t("CATEGORY")}</th>
+            {showAllBranches
+              ? branches.map((branch) => <th className="inventory-branch-heading" colSpan="2" key={branch.id}>{branch.name}</th>)
+              : <><th>{t("IN STOCK")}</th><th>{t("Sold this month")}</th></>}
+            {showAllBranches && <><th rowSpan="2">{t("Total stock")}</th><th rowSpan="2">{t("Total sold this month")}</th></>}
+            <th rowSpan={showAllBranches ? 2 : 1}>{t("REORDER LEVEL")}</th><th rowSpan={showAllBranches ? 2 : 1}>{t("STATUS")}</th>
+            {(isAdmin || (canRestock && !showAllBranches)) && <th rowSpan={showAllBranches ? 2 : 1}>{t("ACTION")}</th>}
+          </tr>
+          {showAllBranches && <tr>{branches.map((branch) => <Fragment key={branch.id}><th>{t("IN STOCK")}</th><th>{t("Sold this month")}</th></Fragment>)}</tr>}
+        </thead>
+        <tbody>{filtered.map((product) => {
+          const branchStockTotal = showAllBranches
+            ? branches.reduce((sum, branch) => sum + stockAtBranch(product, branch.id), 0)
+            : product.stock;
+          const soldTotal = showAllBranches
+            ? branches.reduce((sum, branch) => sum + soldAtBranch(product, branch.id), 0)
+            : soldAtBranch(product, branchId);
+          const lowBranches = showAllBranches ? branches.filter((branch) => {
+            const branchStock = product.branchStocks?.find((stock) => stock.branchId === branch.id);
+            return branchStock && branchStock.quantity <= branchStock.reorderLevel;
+          }) : [];
+          const isLowStock = showAllBranches
+            ? lowBranches.length > 0
+            : product.stock <= product.reorderLevel;
+          const status = branchStockTotal === 0 ? "Out of stock" : isLowStock ? "Low stock" : "In stock";
+          return <tr key={product.id}>
+            <td><span className="customer-cell"><ProductArtwork product={product} variant="thumbnail" /><span className="inventory-product-copy"><strong>{product.name}</strong><small>{[product.brand, product.model, product.storageGb ? `${product.storageGb} GB` : null, product.deviceColor].filter(Boolean).join(" · ") || t("No model details")}</small></span></span></td>
+            <td>{product.sku}</td><td>{t(product.category)}</td>
+            {showAllBranches
+              ? branches.map((branch) => <Fragment key={`${product.id}-${branch.id}`}><td className="inventory-branch-cell">{stockAtBranch(product, branch.id).toLocaleString(locale)}</td><td className="inventory-branch-cell">{soldAtBranch(product, branch.id).toLocaleString(locale)}</td></Fragment>)
+              : <><td className="strong-cell">{product.stock.toLocaleString(locale)}</td><td className="inventory-branch-cell">{soldTotal.toLocaleString(locale)}</td></>}
+            {showAllBranches && <><td className="strong-cell">{branchStockTotal.toLocaleString(locale)}</td><td className="strong-cell">{soldTotal.toLocaleString(locale)}</td></>}
+            <td>{product.reorderLevel.toLocaleString(locale)}</td>
+            <td><span className={`status-pill ${status === "In stock" ? "completed" : "pending"}`}><i />{t(status)}</span>{showAllBranches && lowBranches.length > 0 && <small className="inventory-low-branch-note">{t("Low stock at")}: {lowBranches.map((branch) => branch.name).join(", ")}</small>}</td>
+            {(isAdmin || (canRestock && !showAllBranches)) && <td><div className="inventory-row-actions">
+              {canRestock && !showAllBranches && <button type="button" className="inventory-adjust-button" aria-label={t("Adjust stock for {name}", { name: product.name })} onClick={() => onRestock(product)} disabled={busy}><SlidersHorizontal size={14} />{t("Adjust stock")}</button>}
+              {isAdmin && <button type="button" className="inventory-delete-button" aria-label={t("Permanently delete {name}", { name: product.name })} title={t("Permanent delete product warning")} onClick={() => onDeleteProduct(product)} disabled={busy}><Trash2 size={14} />{t("Delete permanently")}</button>}
+            </div></td>}
+          </tr>;
+        })}</tbody>
+      </table>{filtered.length === 0 && <p className="empty-note">{stockFilter === "in-stock" && !showAllBranches && !query ? t("No products are currently in stock at this branch.") : t("No products match your search.")}</p>}</div>
+    </section>
   </div>;
 }
 
@@ -841,6 +961,10 @@ function GenericPage({ page, workspace, onOpenModal, onSaveSettings, onAssignBra
   const teamManagementAvailable = !workspace.teamManagementError;
   const formatMoney = (value) => new Intl.NumberFormat(locale, { style: "currency", currency: workspace.organization.currency }).format(value);
   const completedDailySales = (dailySales || []).filter((sale) => sale.status === "Completed");
+  const productSalesRows = page === "Sales"
+    ? filtered.filter((sale) => sale.status === "Completed")
+      .flatMap((sale) => (sale.items || []).map((item) => ({ sale, item })))
+    : [];
   const dailyUnitsSold = completedDailySales.reduce((total, sale) => total + sale.totalQuantity, 0);
   const dailyPhonesSold = completedDailySales.reduce((total, sale) => total
     + sale.items.filter((item) => item.category.toLowerCase() === "phones")
@@ -895,6 +1019,22 @@ function GenericPage({ page, workspace, onOpenModal, onSaveSettings, onAssignBra
         <MetricCard title={t("Sales total")} value={formatMoney(dailyRevenue)} change={t("Selected date")} note={t("completed sales")} icon={CircleDollarSign} tone="violet" />
         <MetricCard title={t("Gross profit")} value={formatMoney(dailyGrossProfit)} change={t("Selected date")} note={t("before expenses")} icon={TrendingUp} tone="blue" />
       </div>
+    </section>}
+    {page === "Sales" && <section className="panel table-panel product-sales-breakdown">
+      <div className="panel-heading"><div><h2>{t("Products sold by branch")}</h2><p>{t("Each completed sale item shows its branch, quantity, actual unit price, and total.")}</p></div></div>
+      <div className="table-scroll"><table className="branch-product-sales-table"><thead><tr>
+        <th>{t("BRANCH")}</th><th>{t("DATE & TIME")}</th><th>{t("RECEIPT")}</th><th>{t("SOLD BY")}</th>
+        <th>{t("PRODUCT")}</th><th>{t("UNITS SOLD")}</th><th>{t("Sold price")}</th><th>{t("Line total")}</th><th>{t("GROSS PROFIT")}</th>
+      </tr></thead><tbody>
+        {productSalesRows.map(({ sale, item }) => <tr key={`${sale.id}:${item.id}`}>
+          <td>{sale.branch}</td><td>{formatLocalDate(sale.date, locale, true)}</td><td className="strong-cell">{sale.id}</td>
+          <td>{sale.cashier || t("Team member")}</td><td><span className="branch-sale-product"><strong>{item.name}</strong>{item.sku && <small>{item.sku}</small>}</span></td>
+          <td className="strong-cell">{item.quantity.toLocaleString(locale)}</td><td>{formatMoney(item.unitPrice)}</td>
+          <td className="strong-cell">{formatMoney(item.lineTotal)}</td>
+          <td className="sale-profit-cell">{formatMoney(item.lineTotal - item.unitCost * item.quantity)}</td>
+        </tr>)}
+      </tbody></table>
+      {productSalesRows.length === 0 && <p className="empty-note">{t(dailySalesLoading ? "Loading sales..." : "No completed product sales for this date.")}</p>}</div>
     </section>}
     {page === "Users" && workspace.teamManagementError && <div className="team-management-notice" role="status"><AlertTriangle size={18} /><div><strong>{t("Team management is temporarily unavailable.")}</strong><p>{t("The member list is read-only until the team-members Edge Function is redeployed with gateway JWT verification disabled. The function still validates each session and administrator role.")}</p></div></div>}
     {page === "Reports" && <section className="panel table-panel data-table-panel daily-report-table">
@@ -985,14 +1125,16 @@ function SaleModal({ branches, products, customers, branchId, taxRate, currency,
   </div>;
 }
 
-function Modal({ type, record, branches = [], branchId, onClose, onSave, busy }) {
-  const { t } = useLanguage();
+function Modal({ type, record, branches = [], products = [], branchId, onClose, onSave, busy, error }) {
+  const { t, locale } = useLanguage();
   const [imageFile, setImageFile] = useState(null);
   const [imageError, setImageError] = useState("");
   const [imagePreview, setImagePreview] = useState("");
   const [values, setValues] = useState({
     name: record?.name || "",
     sku: "",
+    productId: record?.id || "",
+    adjustmentType: "add",
     category: type === "expense" ? "Rent" : "Phones",
     brand: "",
     model: "",
@@ -1016,6 +1158,10 @@ function Modal({ type, record, branches = [], branchId, onClose, onSave, busy })
     return () => URL.revokeObjectURL(previewUrl);
   }, [imageFile]);
   const set = (key) => (event) => setValues((current) => ({ ...current, [key]: event.target.value }));
+  const stockProduct = type === "restock"
+    ? record || products.find((product) => product.id === values.productId)
+    : null;
+  const reducingStock = type === "restock" && values.adjustmentType === "reduce";
   const selectImage = (event) => {
     const file = event.target.files?.[0] || null;
     event.target.value = "";
@@ -1038,7 +1184,7 @@ function Modal({ type, record, branches = [], branchId, onClose, onSave, busy })
     setImageError("");
     setValues((current) => ({ ...current, imageFile: null }));
   };
-  const headings = { product: "Add product", expense: "Record expense", branch: "Add branch", restock: "Restock inventory" };
+  const headings = { product: "Add product", expense: "Record expense", branch: "Add branch", restock: "Adjust inventory" };
   return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) onClose(); }}><form className={`modal${type === "product" ? " product-modal" : ""}`} onSubmit={(event) => { event.preventDefault(); onSave(values); }}>
     <div className="modal-header"><div><span className="eyebrow">{t(type === "product" ? "PRODUCT CATALOG" : "MOBILE RETAIL")}</span><h2>{t(headings[type])}</h2></div><button type="button" className="icon-button" onClick={onClose} aria-label={t("Close dialog")} disabled={busy}><X size={19} /></button></div>
     {type === "product" && <>
@@ -1064,8 +1210,18 @@ function Modal({ type, record, branches = [], branchId, onClose, onSave, busy })
     </>}
     {type === "expense" && <><label className="form-field"><span>{t("Expense description")}</span><input autoFocus required value={values.name} onChange={set("name")} placeholder={t("e.g. Store rent")} /></label><div className="form-row"><label className="form-field"><span>{t("Amount")}</span><input type="number" min="0.01" step="0.01" required value={values.amount} onChange={set("amount")} /></label><label className="form-field"><span>{t("Category")}</span><select value={values.category} onChange={set("category")}><option value="Rent">{t("Rent")}</option><option value="Utilities">{t("Utilities")}</option><option value="Transport">{t("Transport")}</option><option value="Supplies">{t("Supplies")}</option><option value="Payroll">{t("Payroll")}</option><option value="Other">{t("Other")}</option></select></label></div></>}
     {type === "branch" && <><label className="form-field"><span>{t("Branch name")}</span><input autoFocus required maxLength={120} value={values.name} onChange={set("name")} placeholder={t("e.g. City Center")} /></label><label className="form-field"><span>{t("Address (optional)")}</span><input value={values.address} onChange={set("address")} placeholder={t("Street, city")} /></label><p className="empty-note">{t("A stock record will be created for each active product at this branch.")}</p></>}
-    {type === "restock" && <><p className="restock-product">{record?.name} · {t("Current stock")}: {record?.stock}</p><div className="form-row"><label className="form-field"><span>{t("Units received")}</span><input autoFocus type="number" min="1" step="1" required value={values.quantity} onChange={set("quantity")} /></label><label className="form-field"><span>{t("New low-stock alert")}</span><input type="number" min="0" step="1" required value={values.reorderLevel} onChange={set("reorderLevel")} /></label></div></>}
-    <div className="modal-actions"><Button type="button" variant="outline" onClick={onClose} disabled={busy}>{t("Cancel")}</Button><Button type="submit" disabled={busy || Boolean(imageError)}>{busy ? t("Saving...") : t(type === "product" && imageFile ? "Add product with photo" : type === "product" ? "Add product" : "Save")}</Button></div>
+    {type === "restock" && <>
+      {!record && <label className="form-field"><span>{t("Select product")}</span><select autoFocus required value={values.productId} onChange={(event) => {
+        const selected = products.find((product) => product.id === event.target.value);
+        setValues((current) => ({ ...current, productId: event.target.value, quantity: "", reorderLevel: String(selected?.reorderLevel ?? 3) }));
+      }}><option value="" disabled>{t("Choose a product")}</option>{products.map((product) => <option key={product.id} value={product.id}>{product.name} · {t("{count} in stock", { count: product.stock.toLocaleString(locale) })}</option>)}</select></label>}
+      {stockProduct && <p className="restock-product">{stockProduct.name} · {t("Current stock")}: {stockProduct.stock.toLocaleString(locale)}</p>}
+      <label className="form-field"><span>{t("Stock action")}</span><select value={values.adjustmentType} onChange={(event) => setValues((current) => ({ ...current, adjustmentType: event.target.value, quantity: "" }))}><option value="add">{t("Receive stock")}</option><option value="reduce" disabled={!stockProduct || stockProduct.stock < 1}>{t("Reduce stock")}</option></select></label>
+      <div className="form-row"><label className="form-field"><span>{t(reducingStock ? "Units to remove" : "Units received")}</span><input autoFocus={Boolean(record)} type="number" min="1" max={reducingStock ? stockProduct?.stock : undefined} step="1" required value={values.quantity} onChange={set("quantity")} disabled={!stockProduct} /></label><label className="form-field"><span>{t("New low-stock alert")}</span><input type="number" min="0" step="1" required value={values.reorderLevel} onChange={set("reorderLevel")} disabled={!stockProduct} /></label></div>
+      {reducingStock && <p className="stock-adjustment-warning">{t("Stock reductions are logged as adjustments and do not change sales or profit totals.")}</p>}
+    </>}
+    {error && <p className="form-error" role="alert">{t(error)}</p>}
+    <div className="modal-actions"><Button type="button" variant="outline" onClick={onClose} disabled={busy}>{t("Cancel")}</Button><Button type="submit" disabled={busy || Boolean(imageError) || (type === "restock" && (!stockProduct || (reducingStock && Number(values.quantity) > stockProduct.stock)))}>{busy ? t("Saving...") : t(type === "product" && imageFile ? "Add product with photo" : type === "product" ? "Add product" : type === "restock" ? "Save stock adjustment" : "Save")}</Button></div>
   </form></div>;
 }
 
@@ -1505,12 +1661,20 @@ function App() {
       }), "Sale completed successfully.", branchId);
     }
     if (modal?.type === "restock") {
+      const quantity = Number(values.quantity);
+      const stockProduct = products.find((product) => product.id === values.productId);
+      const reducingStock = values.adjustmentType === "reduce";
+      if (!stockProduct || !Number.isInteger(quantity) || quantity < 1 || (reducingStock && quantity > stockProduct.stock)) {
+        setError(t("Enter a valid stock adjustment for the selected branch."));
+        return;
+      }
+      if (reducingStock && !window.confirm(t("Confirm stock reduction", { quantity, name: stockProduct.name }))) return;
       return runOperation(() => adjustStock({
         branchId,
-        productId: modal.record.id,
-        quantityDelta: Number(values.quantity),
+        productId: values.productId,
+        quantityDelta: reducingStock ? -quantity : quantity,
         reorderLevel: Number(values.reorderLevel),
-      }), "Inventory updated successfully.");
+      }), reducingStock ? "Stock reduced successfully." : "Inventory increased successfully.");
     }
     if (modal?.type === "expense") {
       return runOperation(() => createExpense({
@@ -1568,6 +1732,14 @@ function App() {
     return runOperation(
       () => archiveProduct(product.id),
       "Product removed from the active catalog. Historical sales are preserved.",
+    );
+  };
+  const permanentlyDeleteInventoryProduct = (product) => {
+    return runOperation(
+      () => deleteProductPermanently(product.id),
+      ({ cleanupError }) => cleanupError
+        ? `Product permanently deleted, but its photo could not be removed: ${cleanupError}`
+        : "Product permanently deleted successfully.",
     );
   };
   const reviewOrderPayment = (orderId, approved) => runOperation(
@@ -1657,7 +1829,14 @@ function App() {
       <Topbar page={activePage} onMenu={() => setSidebarOpen(true)} query={globalSearch} setQuery={setGlobalSearch} profile={profile} />
       {error && <div className="app-error" role="alert">{t(error)}</div>}
       {activePage === "Dashboard" ? <Dashboard products={products} sales={sales} branches={branches} summary={summary} expenses={expenses} profile={profile} onNavigate={setPage} currency={organization.currency} branchId={branchId} />
-        : activePage === "Inventory" ? <InventoryPage products={products} onRestock={(product) => branchId === "all" ? notify("Select a branch to change inventory.") : setModal({ type: "restock", record: product })} currency={organization.currency} canRestock={canRestock} />
+        : activePage === "Inventory" ? <InventoryPage products={products} branches={branches} branchId={workspace.branchId} onBranchChange={setBranchId} onDeleteProduct={permanentlyDeleteInventoryProduct} onRestock={(product) => {
+          if (branchId === "all") {
+            notify("Select a branch to change inventory.");
+            return;
+          }
+          setError("");
+          setModal({ type: "restock", record: product });
+        }} currency={organization.currency} canRestock={canRestock} isAdmin={profile.role === "admin"} busy={busy} />
         : activePage === "Products" ? <ProductPage products={products} customers={customers} customerId={selectedCustomerId} setCustomerId={setSelectedCustomerId} branchId={branchId} onOpenModal={() => { setError(""); setModal({ type: "product" }); }} onUpdateProductImage={updateProductPhoto} onArchiveProduct={archiveCatalogProduct} cart={cart} addToCart={addToCart} removeFromCart={removeFromCart} updateCartUnitPrice={updateCartUnitPrice} onAddNewSaleProduct={addNewSaleProduct} onCheckout={checkout} searchQuery={globalSearch} taxRate={organization.tax_rate} currency={organization.currency} paymentMethod={paymentMethod} setPaymentMethod={setPaymentMethod} busy={busy} canSell={canSell} canManageProducts={canManageProducts} canArchiveProducts={profile.role === "admin"} />
         : activePage === "Orders" ? <OrdersPage orders={workspace.orders} currency={organization.currency} onUpdate={updateOrder} onReviewPayment={reviewOrderPayment} busy={busy} />
             : <GenericPage key={activePage} page={activePage} workspace={workspace} onOpenModal={openModal} onAssignBranch={(record) => { setError(""); setModal({ type: "assignBranch", record }); }} onEditMember={(record) => { setError(""); setModal({ type: "editUser", record }); }} onSaveSettings={saveSettings} busy={busy} />}
@@ -1665,7 +1844,7 @@ function App() {
     {modal && (["user", "assignBranch", "editUser"].includes(modal.type)
       ? <TeamMemberModal key={`${modal.type}-${modal.record?.id || "new"}`} type={modal.type} record={modal.record} branches={branches} onClose={() => setModal(null)} onSave={saveModal} onRemove={removeMember} error={error} busy={busy} />
       : modal.type === "sale" ? <SaleModal branches={branches} products={products} customers={customers} branchId={branchId} taxRate={organization.tax_rate} currency={organization.currency} onClose={() => setModal(null)} onSave={saveModal} error={error} busy={busy} />
-      : <Modal type={modal.type} record={modal.record} branches={branches} branchId={branchId} onClose={() => setModal(null)} onSave={saveModal} busy={busy} />)}
+      : <Modal type={modal.type} record={modal.record} branches={branches} products={products} branchId={branchId} onClose={() => setModal(null)} onSave={saveModal} busy={busy} error={error} />)}
     {toast && <div role="status" className="toast"><Check size={17} />{toast}</div>}
   </div>;
 }
