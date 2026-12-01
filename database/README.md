@@ -22,19 +22,23 @@ Apply these files in filename order in the Supabase SQL Editor or through the Su
 16. `202611300003_quick_sale_products.sql`
 17. `202611300004_product_archive.sql`
 18. `202611300005_permanent_product_delete.sql`
+19. `202612010001_admin_void_sales.sql`
+20. `202612010002_admin_permanent_sale_delete.sql`
+21. `202612010003_public_customer_storefront.sql`
 
 Apply the migrations in order to the same Supabase project used by the
 frontend. If **Add User** reports that Supabase could not create a staff
 account because the Auth trigger failed, apply all missing migrations through
-the final migration above and redeploy the current `team-members` Edge Function.
+`202611270001_staff_invitation_trigger_lockdown.sql` and redeploy the current `team-members` Edge Function.
 The function uses a one-use invitation token and supports both trigger-created
 profiles and its own profile-insert fallback.
 
-The final migration adds per-organization Telebirr and CBE Birr transfer
-details, customer-submitted transaction references, and branch-staff payment
-review. This is a manual transfer workflow, not an automatic payment gateway.
-Staff must verify each transfer in the provider account before completing the
-order; the database prevents unverified transfer orders from becoming sales.
+The manual-customer-payment-review migration adds per-organization Telebirr
+and CBE Birr transfer details, customer-submitted transaction references, and
+branch-staff payment review. This is a manual transfer workflow, not an
+automatic payment gateway. Staff must verify each transfer in the provider
+account before completing the order; the database prevents unverified transfer
+orders from becoming sales.
 
 The customer-profile repair migrations add secured database functions that
 link or create the signed-in customer's profile for the selected organization
@@ -71,3 +75,23 @@ The permanent-product-delete migration adds an administrator-only delete
 action for unused products. The database refuses permanent deletion if the
 product has stock or any sales, customer-order, stock-movement, transfer, or
 serial history; archive those products instead to preserve business records.
+
+The admin-void-sales migration adds an administrator-only action to void a
+completed sale without deleting its history. It restores the sold quantities
+to the original branch, records compensating stock movements, excludes the
+voided sale from completed-sale totals, and marks linked completed customer
+orders as cancelled with a refund required.
+
+The admin-permanent-sale-delete migration adds an administrator-only action to
+permanently remove completed or voided sales. Deleting a completed sale restores
+its stock and records compensating stock movements; deleting an already-voided
+sale does not restore stock again. Linked completed customer orders are
+cancelled with a refund required before the sale and its item rows are deleted.
+
+The public-customer-storefront migration adds a read-only, store-scoped catalog
+for guests. It exposes active branches and products, selling prices, product
+specifications, public product photos, and branch stock only; internal costs,
+customer data, sales, and inventory movements remain private. Customers still
+need an account to submit an order request, and the existing branch order
+workflow continues to validate current stock and record the request for staff
+review.
