@@ -25,6 +25,8 @@ Apply these files in filename order in the Supabase SQL Editor or through the Su
 19. `202612010001_admin_void_sales.sql`
 20. `202612010002_admin_permanent_sale_delete.sql`
 21. `202612010003_public_customer_storefront.sql`
+22. `202612030001_customer_preferred_branch.sql`
+23. `202612030002_product_delete_preserve_history.sql`
 
 Apply the migrations in order to the same Supabase project used by the
 frontend. If **Add User** reports that Supabase could not create a staff
@@ -72,9 +74,13 @@ product from the active catalog without deleting it. Historical sales and
 inventory records remain intact, and archived products cannot be sold again.
 
 The permanent-product-delete migration adds an administrator-only delete
-action for unused products. The database refuses permanent deletion if the
-product has stock or any sales, customer-order, stock-movement, transfer, or
-serial history; archive those products instead to preserve business records.
+action for unused products. The product-delete-history migration updates that
+action so administrators can permanently remove products with current stock
+and completed historical records. It removes live stock, logs that removal,
+and preserves sales, customer-order, inventory-movement, transfer, and serial
+history with product-name snapshots. Products in open customer orders,
+incomplete transfers, or with reserved/in-transit serials must be resolved
+before deletion.
 
 The admin-void-sales migration adds an administrator-only action to void a
 completed sale without deleting its history. It restores the sold quantities

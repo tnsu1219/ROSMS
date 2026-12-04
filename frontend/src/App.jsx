@@ -4,17 +4,17 @@ import {
   Building2, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, CircleDollarSign,
   ClipboardList, CreditCard, Download, Ellipsis, FileBarChart, Filter, ImagePlus, LayoutDashboard,
   LogOut, Menu, Minus, Package, Plus, Printer, Search, Settings, ShoppingBag,
-  ShoppingCart, SlidersHorizontal, Sparkles, Tag, Trash2, TrendingUp, Truck, UserPlus,
+  ShoppingCart, SlidersHorizontal, Tag, Trash2, TrendingUp, Truck, UserPlus,
   UserRound, Users, Wallet, X, ClipboardCheck,
 } from "lucide-react";
 import {
   adjustStock, archiveProduct, assignTeamMemberBranch, confirmUnverifiedAccount, createBranch,
-  createCustomerAccount, createCustomerOrder, createExpense, createProduct, createSale,
+  createCustomerAccount, createCustomerOrder, createExpense, createManagedCustomer, createProduct, createSale,
   deleteProductPermanently, deleteSalePermanently,
-  inviteTeamMember, listCustomerSignupOrganizations,
+  deleteManagedCustomer, inviteTeamMember, listCustomerSignupOrganizations,
   loadBranchProductSales, loadCustomerPortal, loadPublicCustomerStorefront, loadSalesRegister, loadWorkspace, removeTeamMember, reviewCustomerOrderPayment,
   submitCustomerOrderPaymentReference, updateCustomerOrderStatus, updateProductImage, voidSale,
-  updateCustomerProfile, updateOrganization, updateTeamMember,
+  updateCustomerProfile, updateManagedCustomer, updateOrganization, updateTeamMember,
 } from "./lib/data";
 import { isSupabaseConfigured, supabase, supabaseConfigError } from "./lib/supabase";
 import { LanguagePicker, useLanguage } from "./lib/i18n";
@@ -50,6 +50,9 @@ function localDateInputValue(date = new Date()) {
 
 function workspaceLoadErrorMessage(error) {
   const message = error?.message || "";
+  if (/fetch failed|failed to fetch|networkerror|network error|timed out|timeout/i.test(message)) {
+    return "Could not reach the configured Supabase project. Check VITE_SUPABASE_URL, the internet connection, and the project's API availability.";
+  }
   if (/Failed to send a request to the Edge Function/i.test(message)) {
     return "Could not reach the team-management Edge Function. Redeploy team-members with gateway JWT verification disabled to allow CORS preflight; the function still validates each session token and admin role.";
   }
@@ -57,9 +60,20 @@ function workspaceLoadErrorMessage(error) {
     return "The SMS database is available, but this sign-in is not linked to exactly one workspace profile or organization. Check the signed-in user's profile and organization in Supabase.";
   }
   if (/relation "public\.(organizations|branches|products|inventory|sales|expenses|customer_orders|team_invites)" does not exist|schema cache|Could not find the function|Could not find the table/i.test(message)) {
-    return "Supabase sign-in succeeded, but required SMS database objects are missing. Apply the migrations to the same Supabase project configured in .env.local; do not delete existing profiles or users.";
+    return "Supabase sign-in succeeded, but required SMS database objects are missing. Apply the migrations to the same Supabase project configured in .env.local; do not delete existing profiles or users. For this version, apply 202612030002_product_delete_preserve_history.sql last and run NOTIFY pgrst, 'reload schema';.";
+  }
+  if (/column\s+sale_items\.product_name|sale_items\.product_name.*(does not exist|could not find|schema cache)/i.test(message)) {
+    return "The connected Supabase database is missing sale_items.product_name. Apply 202612030002_product_delete_preserve_history.sql to the configured project, then run NOTIFY pgrst, 'reload schema'; and retry.";
   }
   return message || "Unable to load your workspace.";
+}
+
+function withTimeout(promise, timeoutMs, timeoutMessage) {
+  let timeoutId;
+  const timeoutPromise = new Promise((_, reject) => {
+    timeoutId = window.setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => window.clearTimeout(timeoutId));
 }
 
 function customerPortalLoadErrorMessage(error) {
@@ -84,7 +98,7 @@ function Logo({ small = false }) {
 }
 
 function Sidebar({ page, onNavigate, open, onClose, profile, branches, branchId, onBranchChange, lowStockCount, onSignOut, allowedPages }) {
-  const { t } = useLanguage();
+  const { t, locale } = useLanguage();
   const initials = (profile?.full_name || profile?.email || "U").split(/[\s@]+/).filter(Boolean).slice(0, 2).map((part) => part[0]).join("").toUpperCase();
   const visibleGroups = navGroups.map((group) => ({
     ...group,
@@ -477,8 +491,6 @@ function CustomerPortal({
   busy,
   error,
   toast,
-  initialOrderDraft,
-  onOrderDraftConsumed,
   onSignOut,
   onRefresh,
   onPlaceOrder,
@@ -487,9 +499,13 @@ function CustomerPortal({
 }) {
   const { t, locale } = useLanguage();
   const [tab, setTab] = useState("Shop");
-  const [branchId, setBranchId] = useState(portal.branches[0]?.id || "");
+  const [orderHistoryTab, setOrderHistoryTab] = useState("Orders");
+  const [isOrderSheetOpen, setIsOrderSheetOpen] = useState(false);
+  const orderSheetCloseRef = useRef(null);
+  const [branchId, setBranchId] = useState(portal.customer.branchId || portal.branches[0]?.id || "");
   const [cart, setCart] = useState([]);
   const [catalogSearch, setCatalogSearch] = useState("");
+  const [inventorySearch, setInventorySearch] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("All items");
   const [brandFilter, setBrandFilter] = useState("All brands");
   const [storageFilter, setStorageFilter] = useState("All storage");
@@ -497,14 +513,16 @@ function CustomerPortal({
   const [note, setNote] = useState("");
   const [paymentMethod, setPaymentMethod] = useState("cash");
   const [paymentReferences, setPaymentReferences] = useState({});
-  const [orderDraftNotice, setOrderDraftNotice] = useState("");
-  const appliedOrderDraft = useRef(false);
   const [profile, setProfile] = useState({
     name: portal.customer.name || "",
     phone: portal.customer.phone || "",
     address: portal.customer.address || "",
   });
   const moneyText = (value) => money(value, portal.organization.currency, locale);
+  const selectTab = (nextTab) => {
+    setTab(nextTab);
+    setIsOrderSheetOpen(false);
+  };
   const branchName = (id) => portal.branches.find((branch) => branch.id === id)?.name || t("Branch");
   const stockFor = (product) => product.branchStocks.find((branch) => branch.branchId === branchId)?.quantity || 0;
   const categories = [...new Set(portal.products.map((product) => product.category).filter(Boolean))]
@@ -515,35 +533,19 @@ function CustomerPortal({
     .filter(Boolean))]
     .sort((left, right) => left.localeCompare(right));
   useEffect(() => {
-    if (!initialOrderDraft || appliedOrderDraft.current) return;
-    appliedOrderDraft.current = true;
-    const sameStore = initialOrderDraft.organizationId === portal.organization.id;
-    const preferredBranch = portal.branches.find((branch) => branch.id === initialOrderDraft.branchId);
-    const selectedBranchId = preferredBranch?.id || portal.branches[0]?.id || "";
-    let adjusted = !preferredBranch;
-    const productById = new Map(portal.products.map((product) => [product.id, product]));
-    const draftItems = sameStore && selectedBranchId
-      ? initialOrderDraft.items.flatMap(({ id, quantity }) => {
-        const product = productById.get(id);
-        const stock = product?.branchStocks.find((branch) => branch.branchId === selectedBranchId)?.quantity || 0;
-        if (!product || stock < 1) {
-          adjusted = true;
-          return [];
-        }
-        const safeQuantity = Math.min(Math.max(1, Number(quantity) || 1), stock, 99);
-        if (safeQuantity !== quantity) adjusted = true;
-        return [{ ...product, quantity: safeQuantity }];
-      })
-      : [];
-    if (!sameStore || !selectedBranchId || draftItems.length !== initialOrderDraft.items.length) adjusted = true;
-    setBranchId(selectedBranchId);
-    setCart(draftItems);
-    setTab("Shop");
-    if (adjusted) {
-      setOrderDraftNotice(t("Some selected items or quantities changed while you signed in. Review your order before sending it."));
+    if (!portal.branches.some((branch) => branch.id === branchId)) {
+      setBranchId(portal.branches[0]?.id || "");
     }
-    onOrderDraftConsumed?.();
-  }, [initialOrderDraft, onOrderDraftConsumed, portal, t]);
+  }, [branchId, portal.branches]);
+  useEffect(() => {
+    if (!isOrderSheetOpen) return undefined;
+    orderSheetCloseRef.current?.focus();
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") setIsOrderSheetOpen(false);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isOrderSheetOpen]);
   const normalizedSearch = catalogSearch.trim().toLocaleLowerCase();
   const brandProducts = portal.products.filter((product) =>
     (categoryFilter === "All items" || product.category === categoryFilter)
@@ -586,12 +588,36 @@ function CustomerPortal({
         ? items.map((item) => item.id === product.id ? { ...item, quantity: nextQuantity } : item)
         : [...items, { ...product, quantity: nextQuantity }];
   });
+  const selectPickupBranch = (nextBranchId) => {
+    if (nextBranchId === branchId) return true;
+    if (cart.length && !window.confirm(t("Changing the pickup branch will clear your current order. Continue?"))) return false;
+    setBranchId(nextBranchId);
+    setCart([]);
+    return true;
+  };
+  const orderProductFromInventory = (product, targetBranchId) => {
+    const available = Number(product.branchStocks.find((branch) => branch.branchId === targetBranchId)?.quantity || 0);
+    if (available < 1 || !selectPickupBranch(targetBranchId)) return;
+    const branchCart = branchId === targetBranchId ? cart : [];
+    const currentItem = branchCart.find((item) => item.id === product.id);
+    const currentQuantity = currentItem?.quantity || 0;
+    if (currentQuantity >= available || currentQuantity >= 99) return;
+    const nextQuantity = currentQuantity + 1;
+    setCart(currentItem
+      ? branchCart.map((item) => item.id === product.id ? { ...item, quantity: nextQuantity } : item)
+      : [...branchCart, { ...product, quantity: nextQuantity }]);
+    setInventorySearch("");
+    setIsOrderSheetOpen(false);
+    setTab("Shop");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
   const placeOrder = async (event) => {
     event.preventDefault();
     const success = await onPlaceOrder({ branchId, items: cart, note, paymentMethod });
     if (success) {
       setCart([]);
       setNote("");
+      setIsOrderSheetOpen(false);
       setTab("Orders");
     }
   };
@@ -612,38 +638,95 @@ function CustomerPortal({
   const selectedPaymentAccount = paymentMethod === "telebirr"
     ? portal.organization.telebirr_account_number
     : paymentMethod === "cbe" ? portal.organization.cbe_birr_account_number : null;
-  const tabs = ["Shop", "Orders", "Purchases", "My account"];
+  const tabs = [
+    { id: "My account", icon: UserRound },
+    { id: "Inventory", icon: Boxes },
+    { id: "Shop", icon: ShoppingBag },
+    { id: "Orders", icon: ClipboardList },
+  ];
+  const inventoryProducts = portal.products
+    .filter((product) => [
+      product.name,
+      product.brand,
+      product.model,
+      product.sku,
+      product.category,
+      product.deviceColor,
+      product.storageGb ? `${product.storageGb} GB` : "",
+    ].filter(Boolean).join(" ").toLocaleLowerCase().includes(inventorySearch.trim().toLocaleLowerCase()))
+    .sort((left, right) => left.name.localeCompare(right.name));
+  const storeStockCount = portal.products.reduce((total, product) => total
+    + product.branchStocks.reduce((branchTotal, branch) => branchTotal + Number(branch.quantity || 0), 0), 0);
+  const pageHeading = {
+    Inventory: ["STORE INVENTORY", "Availability by branch", "Check current product availability at each pickup location."],
+    Orders: ["ORDER HISTORY", "Orders & purchases", "Track your requests, payment status, and completed purchases."],
+    "My account": ["ACCOUNT SETTINGS", "My account", "Manage the contact details used for your customer account."],
+  }[tab];
 
   return <div className="customer-portal">
+    <aside className="customer-portal-sidebar">
+      <div className="customer-portal-sidebar-brand"><Logo /><div className="customer-portal-store"><strong>{portal.organization.name}</strong><span>{t("Customer account")}</span></div></div>
+      <nav className="customer-portal-nav" aria-label={t("Customer account sections")}>
+        {tabs.map(({ id, icon: Icon }) => <button key={id} type="button" className={tab === id ? "selected" : ""} aria-current={tab === id ? "page" : undefined} onClick={() => selectTab(id)}>
+          <Icon size={18} /><span>{t(id)}</span>{id === "Shop" && cartItemCount > 0 && <span className="customer-tab-count">{cartItemCount}</span>}
+        </button>)}
+      </nav>
+      <div className="customer-portal-sidebar-footer">
+        <div className="customer-sidebar-profile"><span className="customer-sidebar-avatar">{(portal.customer.name || "C").trim().charAt(0).toUpperCase()}</span><span><strong>{portal.customer.name}</strong><small>{portal.customer.email}</small></span></div>
+        <button className="sidebar-logout customer-sidebar-logout" onClick={onSignOut}><LogOut size={17} />{t("Log out")}</button>
+      </div>
+    </aside>
+    <div className="customer-portal-main">
     <header className="customer-portal-header">
-      <Logo />
-      <div className="customer-portal-store"><strong>{portal.organization.name}</strong><span>{t("Customer account")}</span></div>
-      <span className="customer-portal-name">{portal.customer.name}</span>
-      <LanguagePicker className="topbar-language" />
-      <button className="sidebar-logout" onClick={onSignOut}><LogOut size={17} />{t("Log out")}</button>
+      <div className="customer-mobile-brand"><Logo small /><div className="customer-portal-store"><strong>{portal.organization.name}</strong><span>{t("Customer account")}</span></div></div>
+      <div className="customer-portal-header-title"><span>{t("CUSTOMER PORTAL")}</span><strong>{t(tab)}</strong></div>
+      <div className="customer-portal-header-actions"><span className="customer-portal-name">{portal.customer.name}</span><LanguagePicker className="topbar-language" /><button className="sidebar-logout customer-mobile-logout" onClick={onSignOut}><LogOut size={16} /><span>{t("Log out")}</span></button></div>
     </header>
     <main className="customer-portal-content">
-      <PageHeading eyebrow={t("CUSTOMER PORTAL")} title={t("Welcome, {name} 👋", { name: portal.customer.name })} description={t("Browse the store, send a branch order request, and keep track of your account and purchases.")} />
+      {pageHeading && <PageHeading eyebrow={t(pageHeading[0])} title={t(pageHeading[1])} description={t(pageHeading[2])} />}
       {error && <div className="app-error" role="alert">{t(error)}</div>}
-      {orderDraftNotice && <div className="user-invite-note customer-draft-notice" role="status">{t(orderDraftNotice)}</div>}
-      <nav className="customer-tabs" aria-label={t("Customer account sections")}>
-        {tabs.map((item) => <button key={item} type="button" className={tab === item ? "selected" : ""} onClick={() => setTab(item)}>{t(item)}{item === "Shop" && cartItemCount > 0 && <span className="customer-tab-count">{cartItemCount}</span>}</button>)}
-      </nav>
+
+      {tab === "Inventory" && <section className="customer-inventory-page">
+        <div className="customer-inventory-summary">
+          <article><span>{t("Active products")}</span><strong>{portal.products.length.toLocaleString(locale)}</strong><small>{t("Across the store catalog")}</small></article>
+          <article><span>{t("Available units")}</span><strong>{storeStockCount.toLocaleString(locale)}</strong><small>{t("Across all pickup branches")}</small></article>
+          <article><span>{t("Pickup branches")}</span><strong>{portal.branches.length.toLocaleString(locale)}</strong><small>{t("Ready to serve you")}</small></article>
+        </div>
+        <section className="panel customer-inventory-panel">
+          <div className="customer-inventory-heading"><div><h2>{t("Availability by branch")}</h2><p>{t("Compare current stock at every active pickup location.")}</p></div><label className="customer-inventory-search"><Search size={16} /><input type="search" aria-label={t("Search inventory")} placeholder={t("Search products, brand or model")} value={inventorySearch} onChange={(event) => setInventorySearch(event.target.value)} /></label></div>
+          {inventoryProducts.length > 0 ? <>
+            <div className="customer-inventory-table-wrap"><table className="customer-inventory-table"><thead><tr><th>{t("Product")}</th>{portal.branches.map((branch) => <th key={branch.id}>{branch.name}</th>)}<th>{t("Total available")}</th></tr></thead><tbody>
+              {inventoryProducts.map((product) => {
+                const total = product.branchStocks.reduce((sum, stock) => sum + Number(stock.quantity || 0), 0);
+                return <tr key={product.id}><td><span className="customer-inventory-product"><ProductArtwork product={product} variant="thumbnail" /><span><strong>{product.name}</strong><small>{[product.brand, product.model, product.storageGb ? `${product.storageGb} GB` : null, product.deviceColor].filter(Boolean).join(" · ") || product.sku}</small><b>{t("Price")}: {moneyText(product.price)}</b></span></span></td>
+                  {portal.branches.map((branch) => {
+                    const quantity = product.branchStocks.find((stock) => stock.branchId === branch.id)?.quantity || 0;
+                    const cartQuantity = branchId === branch.id ? cart.find((item) => item.id === product.id)?.quantity || 0 : 0;
+                    return <td key={branch.id}><div className="customer-inventory-branch-cell"><span className={`customer-branch-stock${quantity < 1 ? " unavailable" : ""}`}>{quantity.toLocaleString(locale)}<small>{t(quantity > 0 ? "available" : "out of stock")}</small></span><button type="button" className="customer-inventory-order-button" aria-label={t("Order online")} onClick={() => orderProductFromInventory(product, branch.id)} disabled={quantity < 1 || cartQuantity >= quantity || cartQuantity >= 99}><ShoppingCart size={13} />{t("Order online")}</button></div></td>;
+                  })}
+                  <td className="customer-inventory-total">{total.toLocaleString(locale)}</td>
+                </tr>;
+              })}
+            </tbody></table></div>
+            <div className="customer-inventory-mobile-list">
+              {inventoryProducts.map((product) => <article className="customer-inventory-mobile-card" key={product.id}>
+                <div className="customer-inventory-product"><ProductArtwork product={product} variant="thumbnail" /><span><strong>{product.name}</strong><small>{[product.brand, product.model, product.storageGb ? `${product.storageGb} GB` : null, product.deviceColor].filter(Boolean).join(" · ") || product.sku}</small><b>{t("Price")}: {moneyText(product.price)}</b></span></div>
+                <div className="customer-inventory-mobile-branches">{portal.branches.map((branch) => {
+                  const quantity = product.branchStocks.find((stock) => stock.branchId === branch.id)?.quantity || 0;
+                  const cartQuantity = branchId === branch.id ? cart.find((item) => item.id === product.id)?.quantity || 0 : 0;
+                  return <div key={branch.id}><span>{branch.name}</span><strong className={quantity < 1 ? "unavailable" : ""}>{quantity.toLocaleString(locale)} <small>{t(quantity > 0 ? "available" : "out of stock")}</small></strong><button type="button" className="customer-inventory-order-button" aria-label={t("Order online")} onClick={() => orderProductFromInventory(product, branch.id)} disabled={quantity < 1 || cartQuantity >= quantity || cartQuantity >= 99}><ShoppingCart size={13} />{t("Order online")}</button></div>;
+                })}</div>
+              </article>)}
+            </div>
+          </> : <div className="customer-catalog-empty"><span><Package size={25} /></span><strong>{t(inventorySearch ? "No products found" : "The store has no active products available right now.")}</strong><p>{t(inventorySearch ? "Try another search to see more products." : "Please check back soon or contact the store for help.")}</p></div>}
+        </section>
+      </section>}
 
       {tab === "Shop" && <div className="customer-shop-layout">
         <section className="panel customer-catalog">
-          <div className="customer-shop-hero">
-            <div className="customer-shop-hero-copy">
-              <span className="customer-shop-eyebrow"><Sparkles size={14} />{t("THE STORE, JUST FOR YOU")}</span>
-              <h2>{t("Find something you'll love")}</h2>
-              <p>{t("Explore the live catalog, check branch availability, and send your order when you're ready.")}</p>
-              <span className="customer-shop-product-count"><Package size={15} />{t("{count} products to explore", { count: portal.products.length.toLocaleString(locale) })}</span>
-            </div>
-            <div className="customer-shop-hero-art" aria-hidden="true"><ShoppingBag size={74} strokeWidth={1.15} /><span><Sparkles size={19} /></span></div>
-          </div>
           <div className="customer-catalog-toolbar">
-            <div className="customer-catalog-heading"><div><h2>{t("Available products")}</h2><p>{t("Choose the branch where you want to collect your order.")}</p></div></div>
-            <label className="customer-branch-picker"><span>{t("Pickup branch")}</span><select aria-label={t("Select branch")} value={branchId} onChange={(event) => { setBranchId(event.target.value); setCart([]); }}><option value="" disabled>{t("Select branch")}</option>{portal.branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}</select></label>
+            <div className="customer-catalog-heading"><div><h2>{t("Featured mobile phones")}</h2><p>{t("Choose a pickup branch to see availability.")}</p></div></div>
+            <label className="customer-branch-picker"><span>{t("Pickup branch")}</span><select aria-label={t("Select branch")} value={branchId} onChange={(event) => selectPickupBranch(event.target.value)}><option value="" disabled>{t("Select branch")}</option>{portal.branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}</select></label>
           </div>
           <div className="customer-catalog-tools">
             <label className="customer-catalog-search"><Search size={17} /><input type="search" aria-label={t("Search the store")} placeholder={t("Search products, brand or model")} value={catalogSearch} onChange={(event) => setCatalogSearch(event.target.value)} />{catalogSearch && <button type="button" aria-label={t("Clear search")} onClick={() => setCatalogSearch("")}><X size={15} /></button>}</label>
@@ -680,24 +763,40 @@ function CustomerPortal({
           {!portal.products.length && <div className="customer-catalog-empty"><span><Package size={25} /></span><strong>{t("The store has no active products available right now.")}</strong><p>{t("Please check back soon or contact the store for help.")}</p></div>}
           {portal.products.length > 0 && visibleProducts.length === 0 && <div className="customer-catalog-empty"><span><Search size={25} /></span><strong>{t("No products found")}</strong><p>{t("Try another search or clear your filters to see the full catalog.")}</p><button type="button" onClick={() => { setCatalogSearch(""); setCategoryFilter("All items"); setBrandFilter("All brands"); setStorageFilter("All storage"); }}>{t("Clear filters")}</button></div>}
         </section>
-        <form className="panel customer-order-cart" onSubmit={placeOrder}>
-          <div className="cart-heading"><div className="customer-cart-title"><span><ShoppingCart size={17} /></span><div><h2>{t("Your order")}</h2><p>{t("{count} items", { count: cartItemCount.toLocaleString(locale) })}</p></div></div>{cart.length > 0 && <button type="button" className="text-button" onClick={() => setCart([])}>{t("Clear")}</button>}</div>
-          {branchId && <p className="customer-cart-branch"><Check size={14} />{t("Pickup at")} <strong>{branchName(branchId)}</strong></p>}
-          <div className="cart-items customer-cart-items">{cart.map((item) => <div className="cart-item customer-cart-item" key={item.id}><ProductArtwork product={item} variant="cart" /><span className="cart-item-copy"><strong>{item.name}</strong><small>{moneyText(item.price)} · {t("each")}</small><span className="quantity-controls"><button type="button" onClick={() => updateQuantity(item, -1)} aria-label={t("Decrease quantity")}><Minus size={13} /></button><b>{item.quantity.toLocaleString(locale)}</b><button type="button" onClick={() => updateQuantity(item, 1)} aria-label={t("Increase quantity")} disabled={item.quantity >= stockFor(item) || item.quantity >= 99}><Plus size={13} /></button></span></span><strong>{moneyText(item.price * item.quantity)}</strong></div>)}
-            {!cart.length && <div className="customer-cart-empty"><span><ShoppingCart size={23} /></span><strong>{t("Your order is empty")}</strong><p>{t("Add a product from the catalog to get started.")}</p></div>}
-          </div>
-          <label className="form-field"><span>{t("Note for the branch (optional)")}</span><textarea rows="3" maxLength="500" value={note} onChange={(event) => setNote(event.target.value)} /></label>
-          <div className="customer-order-summary"><div><span>{t("Subtotal")}</span><strong>{moneyText(cartSubtotal)}</strong></div><div><span>{t("Estimated tax")}</span><strong>{moneyText(cartTax)}</strong></div><div className="customer-order-grand-total"><span>{t("Estimated total")}</span><strong>{moneyText(cartTotal)}</strong></div><small>{t("Final total is confirmed by the branch when your order is reviewed.")}</small></div>
-          <label className="form-field payment-select"><span>{t("Payment method")}</span><select value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)}><option value="cash">{t("Cash")}</option><option value="card">{t("Card")}</option><option value="mobile">{t("Mobile money")}</option><option value="telebirr" disabled={!portal.organization.telebirr_account_number}>{t("Telebirr")}</option><option value="cbe" disabled={!portal.organization.cbe_birr_account_number}>{t("CBE Birr")}</option></select></label>
-          {paymentMethod === "telebirr" || paymentMethod === "cbe"
-            ? <p className="user-invite-note">{t("This is a manual transfer. Wait for branch confirmation, transfer to the store account, then submit the transaction reference. Staff verify payments manually.")}</p>
-            : <p className="user-invite-note">{t("This is an order request, not a payment. The branch must confirm availability before it is final. Stock is not reserved until confirmed.")}</p>}
-          {(paymentMethod === "telebirr" || paymentMethod === "cbe") && !selectedPaymentAccount && <p className="form-error" role="alert">{t("This payment method is not configured by the store yet.")}</p>}
-          <Button type="submit" disabled={busy || !branchId || !cart.length || ((paymentMethod === "telebirr" || paymentMethod === "cbe") && !selectedPaymentAccount)}>{busy ? t("Sending request...") : t("Send order request")}</Button>
+        <form className={`panel customer-order-cart${isOrderSheetOpen ? " customer-order-sheet-open" : ""}`} onSubmit={placeOrder} role={isOrderSheetOpen ? "dialog" : undefined} aria-modal={isOrderSheetOpen ? "true" : undefined} aria-labelledby="customer-order-title">
+          <div className="cart-heading"><div className="customer-cart-title"><span><ShoppingCart size={17} /></span><div><h2 id="customer-order-title">{t("Your order")}</h2><p>{t("{count} items", { count: cartItemCount.toLocaleString(locale) })}</p></div></div><div className="customer-cart-heading-actions">{cart.length > 0 && <button type="button" className="text-button" onClick={() => setCart([])}>{t("Clear")}</button>}<button ref={orderSheetCloseRef} type="button" className="customer-order-sheet-close" aria-label={t("Close order")} onClick={() => setIsOrderSheetOpen(false)}><X size={19} /></button></div></div>
+          {cart.length > 0 ? <>
+            {branchId && <p className="customer-cart-branch"><Check size={14} />{t("Pickup at")} <strong>{branchName(branchId)}</strong></p>}
+            <div className="cart-items customer-cart-items">{cart.map((item) => <div className="cart-item customer-cart-item" key={item.id}><ProductArtwork product={item} variant="cart" /><span className="cart-item-copy"><strong>{item.name}</strong><small>{moneyText(item.price)} · {t("each")}</small><span className="quantity-controls"><button type="button" onClick={() => updateQuantity(item, -1)} aria-label={t("Decrease quantity")}><Minus size={13} /></button><b>{item.quantity.toLocaleString(locale)}</b><button type="button" onClick={() => updateQuantity(item, 1)} aria-label={t("Increase quantity")} disabled={item.quantity >= stockFor(item) || item.quantity >= 99}><Plus size={13} /></button></span></span><strong>{moneyText(item.price * item.quantity)}</strong></div>)}</div>
+            <label className="form-field"><span>{t("Note for the branch (optional)")}</span><textarea rows="3" maxLength="500" value={note} onChange={(event) => setNote(event.target.value)} /></label>
+            <div className="customer-order-summary"><div><span>{t("Subtotal")}</span><strong>{moneyText(cartSubtotal)}</strong></div><div><span>{t("Estimated tax")}</span><strong>{moneyText(cartTax)}</strong></div><div className="customer-order-grand-total"><span>{t("Estimated total")}</span><strong>{moneyText(cartTotal)}</strong></div><small>{t("Final total is confirmed by the branch when your order is reviewed.")}</small></div>
+            <label className="form-field payment-select"><span>{t("Payment method")}</span><select value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)}><option value="cash">{t("Cash")}</option><option value="card">{t("Card")}</option><option value="mobile">{t("Mobile money")}</option><option value="telebirr" disabled={!portal.organization.telebirr_account_number}>{t("Telebirr")}</option><option value="cbe" disabled={!portal.organization.cbe_birr_account_number}>{t("CBE Birr")}</option></select></label>
+            {paymentMethod === "telebirr" || paymentMethod === "cbe"
+              ? <p className="user-invite-note">{t("This is a manual transfer. Wait for branch confirmation, transfer to the store account, then submit the transaction reference. Staff verify payments manually.")}</p>
+              : <p className="user-invite-note">{t("This is an order request, not a payment. The branch must confirm availability before it is final. Stock is not reserved until confirmed.")}</p>}
+            {(paymentMethod === "telebirr" || paymentMethod === "cbe") && !selectedPaymentAccount && <p className="form-error" role="alert">{t("This payment method is not configured by the store yet.")}</p>}
+            <Button type="submit" disabled={busy || !branchId || ((paymentMethod === "telebirr" || paymentMethod === "cbe") && !selectedPaymentAccount)}>{busy ? t("Sending request...") : t("Send order request")}</Button>
+          </> : <div className="customer-cart-empty customer-cart-empty-state">
+            <span><ShoppingCart size={23} /></span>
+            <strong>{t("Your order is empty")}</strong>
+            <p>{t("Add a product from the catalog to get started.")}</p>
+            <Button type="button" onClick={() => setIsOrderSheetOpen(false)}>{t("Shop")}</Button>
+          </div>}
         </form>
+        <button type="button" className={`customer-order-scrim${isOrderSheetOpen ? " customer-order-scrim-visible" : ""}`} aria-label={t("Close order")} onClick={() => setIsOrderSheetOpen(false)} />
+        <button type="button" className={`customer-mobile-order-trigger${isOrderSheetOpen ? " is-hidden" : ""}`} aria-haspopup="dialog" aria-expanded={isOrderSheetOpen} onClick={() => setIsOrderSheetOpen(true)}>
+          <span className="customer-mobile-order-icon"><ShoppingCart size={19} /><i>{cartItemCount.toLocaleString(locale)}</i></span>
+          <span className="customer-mobile-order-copy"><strong>{cartItemCount ? t("Your order") : t("Your order is empty")}</strong><small>{cartItemCount ? t("{count} items", { count: cartItemCount.toLocaleString(locale) }) : t("Add a product from the catalog to get started.")}</small></span>
+          {cartItemCount > 0 && <strong className="customer-mobile-order-total">{moneyText(cartTotal)}</strong>}
+          <span className="customer-mobile-order-action">{cartItemCount ? t("Review") : t("Shop")}</span>
+        </button>
       </div>}
 
-      {tab === "Orders" && <section className="customer-order-list">
+      {tab === "Orders" && <section className="customer-history-page">
+        <div className="customer-order-switch" role="tablist" aria-label={t("Order history")}>
+          {["Orders", "Purchases"].map((item) => <button key={item} type="button" role="tab" aria-selected={orderHistoryTab === item} className={orderHistoryTab === item ? "selected" : ""} onClick={() => setOrderHistoryTab(item)}>{t(item)}{item === "Orders" && portal.orders.length > 0 && <span>{portal.orders.length.toLocaleString(locale)}</span>}</button>)}
+        </div>
+        {orderHistoryTab === "Orders" && <section className="customer-order-list">
         {portal.orders.map((order) => <article className="panel customer-order-card" key={order.id}>
           <div className="panel-heading"><div><h2>{t("Order request")} · {order.id.slice(0, 8).toUpperCase()}</h2><p>{branchName(order.branch_id)} · {formatLocalDate(order.created_at, locale, true)}</p></div><span className={`status-pill ${order.status === "completed" ? "completed" : order.status === "cancelled" ? "voided" : "pending"}`}><i />{t(order.status)}</span></div>
           {order.items.map((item, index) => <div className="stock-alert-row" key={`${order.id}-${index}`}><span className="stock-product"><strong>{item.product_name}</strong><small>{item.quantity} × {moneyText(Number(item.unit_price))}</small></span><span className="stock-level"><strong>{moneyText(Number(item.line_total))}</strong></span></div>)}
@@ -722,14 +821,15 @@ function CustomerPortal({
         </article>)}
         {!portal.orders.length && <section className="panel"><p className="empty-note">{t("You have no order requests yet.")}</p></section>}
         <Button variant="outline" onClick={onRefresh}>{t("Refresh orders")}</Button>
-      </section>}
+        </section>}
 
-      {tab === "Purchases" && <section className="customer-order-list">
+      {orderHistoryTab === "Purchases" && <section className="customer-order-list">
         {portal.purchases.map((purchase) => <article className="panel customer-order-card" key={purchase.id}>
           <div className="panel-heading"><div><h2>{t("Receipt")} {purchase.receipt_number}</h2><p>{branchName(purchase.branch_id)} · {formatLocalDate(purchase.created_at, locale, true)}</p></div><strong>{moneyText(purchase.total)}</strong></div>
-          {purchase.items.map((item, index) => <div className="stock-alert-row" key={`${purchase.id}-${index}`}><span className="stock-product"><strong>{item.products?.name || t("Product")}</strong><small>{item.quantity} × {moneyText(Number(item.unit_price))}</small></span><span className="stock-level"><strong>{moneyText(Number(item.line_total))}</strong></span></div>)}
+          {purchase.items.map((item, index) => <div className="stock-alert-row" key={`${purchase.id}-${index}`}><span className="stock-product"><strong>{item.products?.name || item.product_name || t("Product")}</strong><small>{item.quantity} × {moneyText(Number(item.unit_price))}</small></span><span className="stock-level"><strong>{moneyText(Number(item.line_total))}</strong></span></div>)}
         </article>)}
         {!portal.purchases.length && <section className="panel"><p className="empty-note">{t("Your completed purchases will appear here.")}</p></section>}
+      </section>}
       </section>}
 
       {tab === "My account" && <form className="panel customer-account-form" onSubmit={saveProfile}>
@@ -738,9 +838,16 @@ function CustomerPortal({
         <label className="form-field"><span>{t("Phone")}</span><input type="tel" maxLength={40} value={profile.phone} onChange={(event) => setProfile({ ...profile, phone: event.target.value })} /></label>
         <label className="form-field"><span>{t("Address")}</span><textarea rows="3" maxLength={300} value={profile.address} onChange={(event) => setProfile({ ...profile, address: event.target.value })} /></label>
         <Button type="submit" disabled={busy}>{busy ? t("Saving...") : t("Save account details")}</Button>
+        <Button type="button" className="customer-account-mobile-logout" variant="outline" onClick={onSignOut}><LogOut size={16} />{t("Log out")}</Button>
       </form>}
     </main>
     {toast && <div role="status" className="toast"><Check size={17} />{toast}</div>}
+    </div>
+    <nav className="customer-mobile-nav" aria-label={t("Customer account sections")}>
+      {tabs.map(({ id, icon: Icon }) => <button key={id} type="button" className={tab === id ? "selected" : ""} aria-current={tab === id ? "page" : undefined} onClick={() => selectTab(id)}>
+        <Icon size={20} /><span>{t(id)}</span>{id === "Shop" && cartItemCount > 0 && <i>{cartItemCount}</i>}
+      </button>)}
+    </nav>
   </div>;
 }
 
@@ -882,7 +989,7 @@ function ProductPage({ products, customers, customerId, setCustomerId, branchId,
     <PageHeading eyebrow={t("PRODUCT CATALOG")} title={t("Products & POS")} description={t("{products} products · {units} units in stock{branches}.", { products: products.length.toLocaleString(locale), units: totalUnits.toLocaleString(locale), branches: branchId === "all" ? t(" across all branches") : "" })} actions={canManageProducts && <Button className="add-product-button" icon={Plus} onClick={onOpenModal}>{t("Add product")}</Button>} />
     <div className="pos-layout">
       <section className="panel catalog-panel">
-        <div className="catalog-toolbar"><div className="tab-switch"><button className={activeTab === "catalog" ? "selected" : ""} onClick={() => setTab("catalog")}><Package size={16} />{t("Catalog")}</button>{canSell && <button className={activeTab === "pos" ? "selected" : ""} onClick={() => branchId !== "all" && setTab("pos")} disabled={branchId === "all"} title={branchId === "all" ? t("Select one branch to make a sale") : undefined}><ShoppingCart size={16} />{t("Point of sale")}</button>}</div><div className="catalog-controls"><label className="field-search"><Search size={16} /><input autoFocus={canSell && activeTab === "pos" && branchId !== "all"} aria-label={t(activeTab === "pos" ? "Search products to sell..." : "Search products...")} placeholder={t(activeTab === "pos" ? "Search products to sell..." : "Search products...")} value={search} onChange={(e) => setSearch(e.target.value)} /></label><select aria-label={t("Filter products")} value={filter} onChange={(e) => setFilter(e.target.value)}><option value="All products">{t("All products")}</option><option value="Low stock">{t("Low stock")}</option>{categories.map((category) => <option key={category} value={category}>{t(category)}</option>)}</select></div></div>
+        <div className="catalog-toolbar"><div className="tab-switch"><button className={activeTab === "catalog" ? "selected" : ""} onClick={() => setTab("catalog")}><Package size={16} />{t("Catalog")}</button></div><div className="catalog-controls"><label className="field-search"><Search size={16} /><input autoFocus={canSell && activeTab === "pos" && branchId !== "all"} aria-label={t(activeTab === "pos" ? "Search products to sell..." : "Search products...")} placeholder={t(activeTab === "pos" ? "Search products to sell..." : "Search products...")} value={search} onChange={(e) => setSearch(e.target.value)} /></label><select aria-label={t("Filter products")} value={filter} onChange={(e) => setFilter(e.target.value)}><option value="All products">{t("All products")}</option><option value="Low stock">{t("Low stock")}</option>{categories.map((category) => <option key={category} value={category}>{t(category)}</option>)}</select></div></div>
         <div className="category-chips">{["All products", "Low stock", ...categories].map((item) => <button className={filter === item ? "chip-active" : ""} key={item} onClick={() => setFilter(item)}>{t(item)}</button>)}</div>
         {activeTab === "catalog" ? <div className="product-grid">{shown.map((product) => <article className="product-card" key={product.id}><div className={`product-card-image ${product.color}`}><ProductArtwork product={product} variant="catalog" />{canManageProducts && <label className="product-image-admin-button" title={t(product.imageUrl ? "Replace product photo" : "Add product photo")}><input type="file" accept="image/jpeg,image/png,image/webp" aria-label={t(product.imageUrl ? "Replace photo for {name}" : "Add photo for {name}", { name: product.name })} disabled={busy} onChange={(event) => { const imageFile = event.target.files?.[0]; event.target.value = ""; if (imageFile) onUpdateProductImage(product, imageFile); }} /><ImagePlus size={15} /><span>{t(product.imageUrl ? "Change photo" : "Add photo")}</span></label>}<button aria-label={t("Add {name} to cart", { name: product.name })} onClick={() => addToCart(product)} disabled={!canSell || branchId === "all" || !canAddProduct(product)} title={!canSell ? undefined : branchId === "all" ? t("Select one branch to make a sale") : undefined}><Plus size={17} /></button></div><div className="product-card-body"><span className="product-category">{t(productSubtitle(product))}</span><h3>{product.name}</h3><small className="product-sku">{product.sku} · {t(product.category)}</small><div className="product-card-footer"><strong>{formatMoney(product.price)}</strong><span className={product.stock <= product.reorderLevel ? "stock-warning" : ""}>{t("{count} in stock", { count: product.stock.toLocaleString(locale) })}</span></div>{canSell && <button type="button" className="product-sell-button" onClick={() => sellOne(product)} disabled={!canAddProduct(product)} title={branchId === "all" ? t("Select one branch to make a sale") : undefined}>{t("Sell one")}</button>}{canArchiveProducts && <button type="button" className="product-archive-button" onClick={() => onArchiveProduct(product)} disabled={busy} title={t("Archive product keeps sales history")}><Trash2 size={14} />{t("Archive product")}</button>}{branchId === "all" && product.branchStocks?.length > 0 && <small className="product-branch-stock">{product.branchStocks.filter((branch) => branch.quantity > 0).map((branch) => `${branch.branchName}: ${branch.quantity.toLocaleString(locale)}`).join(" · ") || t("No stock assigned to a branch yet")}</small>}</div></article>)}</div> : <div className="pos-list">{shown.map((product) => <ProductTile key={product.id} product={product} onSellOne={sellOne} currency={currency} disabled={!canAddProduct(product)} />)}</div>}
         {shown.length === 0 && <p className="empty-note">{t("No products match your search. Add your first product to get started.")}</p>}
@@ -905,14 +1012,14 @@ function ProductPage({ products, customers, customerId, setCustomerId, branchId,
           <p className="new-sale-stock-note">{t("Quantity sold cannot exceed the stock on hand. Sales, remaining stock, and gross profit are calculated automatically.")}</p>
           <Button type="submit" disabled={busy || branchId === "all"}>{t("Add phone to sale")}</Button>
         </form>}
-        <div className="cart-items">{cart.length === 0 ? <div className="empty-cart"><span><ShoppingCart size={23} /></span><strong>{t("Your cart is empty")}</strong><p>{t("Add products to start a sale")}</p></div> : cart.map((item) => {
+        <div className="cart-items">{cart.length === 0 ? <div className="empty-cart"><strong>{t("Your cart is empty")}</strong><p>{t("Add products to start a sale")}</p></div> : cart.map((item) => {
           const unitPrice = Number(item.unitPrice ?? item.price);
           const specifications = [item.brand, item.model, item.storageGb ? `${item.storageGb} GB` : null, item.deviceColor, item.sku && `${t("SKU")} ${item.sku}`].filter(Boolean).join(" · ");
           return <div className="cart-item" key={item.id}><ProductArtwork product={item} variant="cart" /><span className="cart-item-copy"><strong>{item.name}</strong>{specifications && <small>{specifications}</small>}<label className="cart-price-input"><span>{t("Sold price")}</span><input type="number" min="0" step="0.01" inputMode="decimal" aria-label={t("Sold price for {name}", { name: item.name })} value={item.unitPrice ?? item.price} onChange={(event) => updateCartUnitPrice(item.id, event.target.value)} onBlur={(event) => { const value = event.currentTarget.value; if (value.trim() !== "" && Number.isFinite(Number(value)) && Number(value) >= 0) updateCartUnitPrice(item.id, Number(value).toFixed(2)); }} /></label><small className={`cart-item-profit${unitPrice < Number(item.cost) ? " loss" : ""}`}>{t("Estimated gross profit")}: {formatMoney((unitPrice - Number(item.cost)) * item.quantity)}</small><span className="quantity-controls"><button onClick={() => removeFromCart(item.id)} aria-label={t("Decrease quantity")}><Minus size={13} /></button><b>{item.quantity.toLocaleString(locale)}</b><button onClick={() => addToCart(item)} aria-label={t("Increase quantity")}><Plus size={13} /></button></span></span><strong>{formatMoney(unitPrice * item.quantity)}</strong></div>;
         })}</div>
         <label className="form-field payment-select"><span>{t("Payment method")}</span><select value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)}><option value="cash">{t("Cash")}</option><option value="card">{t("Card")}</option><option value="mobile">{t("Mobile money")}</option><option value="telebirr">{t("Telebirr")}</option><option value="cbe">{t("CBE Birr")}</option></select></label>
         <div className="cart-summary"><div><span>{t("Subtotal")}</span><strong>{formatMoney(subtotal)}</strong></div><div><span>{t("Tax")} ({(Number(taxRate || 0) * 100).toLocaleString(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%)</span><strong>{formatMoney(tax)}</strong></div><div className="cart-total"><span>{t("Total")}</span><strong>{formatMoney(subtotal + tax)}</strong></div></div>
-        <Button className="checkout-button" icon={CreditCard} onClick={onCheckout} disabled={!cart.length || !validCartPrices || busy}>{busy ? t("Saving sale...") : t("Charge {amount}", { amount: formatMoney(subtotal + tax) })}</Button>
+        <Button className="checkout-button" onClick={onCheckout} disabled={!cart.length || !validCartPrices || busy}>{busy ? t("Saving sale...") : t("Charge {amount}", { amount: formatMoney(subtotal + tax) })}</Button>
       </aside>}
     </div>
   </div>;
@@ -1050,7 +1157,7 @@ function InventoryPage({ products, branches, branchId, onBranchChange, onRestock
   </div>;
 }
 
-function GenericPage({ page, workspace, onOpenModal, onSaveSettings, onAssignBranch, onEditMember, onVoidSale, onDeleteSale, busy }) {
+function GenericPage({ page, workspace, onOpenModal, onSaveSettings, onAssignBranch, onEditMember, onEditCustomer, onDeleteCustomer, onVoidSale, onDeleteSale, busy }) {
   const { t, locale } = useLanguage();
   const [filter, setFilter] = useState("");
   const [salesDate, setSalesDate] = useState(localDateInputValue);
@@ -1123,6 +1230,9 @@ function GenericPage({ page, workspace, onOpenModal, onSaveSettings, onAssignBra
   const filteredTeam = workspace.team.filter((member) =>
     `${member.full_name} ${member.email} ${member.role} ${member.status} ${workspace.branches.find((branch) => branch.id === member.branch_id)?.name || ""}`
       .toLowerCase().includes(filter.toLowerCase()));
+  const filteredCustomers = (workspace.customers || []).filter((customer) =>
+    `${customer.name} ${customer.email || ""} ${customer.phone || ""} ${workspace.branches.find((branch) => branch.id === customer.branch_id)?.name || ""}`
+      .toLowerCase().includes(filter.toLowerCase()));
   const visibleCount = page === "Users" ? filteredTeam.length : filtered.length;
   const teamManagementAvailable = !workspace.teamManagementError;
   const formatMoney = (value) => new Intl.NumberFormat(locale, { style: "currency", currency: workspace.organization.currency }).format(value);
@@ -1156,7 +1266,7 @@ function GenericPage({ page, workspace, onOpenModal, onSaveSettings, onAssignBra
   const rowsCount = page === "Sales" || page === "Reports" ? dailySales?.length || 0 : page === "Expenses" ? workspace.expenses.length : page === "Branches" ? workspace.branches.length : workspace.team.length;
   return <div className="page-content">
     <PageHeading eyebrow={eyebrow} title={title} description={description} actions={page === "Users"
-      ? <Button className="add-user-button" icon={UserPlus} onClick={() => onOpenModal("user")} disabled={!teamManagementAvailable} title={!teamManagementAvailable ? t("Deploy the team-management function to enable this action.") : undefined}>{t("Add User")}</Button>
+      ? <><Button className="add-user-button" icon={UserPlus} onClick={() => onOpenModal("customer")} disabled={!teamManagementAvailable}>{t("Add Customer")}</Button><Button className="add-user-button" icon={UserPlus} onClick={() => onOpenModal("user")} disabled={!teamManagementAvailable} title={!teamManagementAvailable ? t("Deploy the team-management function to enable this action.") : undefined}>{t("Add User")}</Button></>
       : buttonLabelKey && <Button icon={page === "Reports" ? Printer : Plus} onClick={() => page === "Reports" ? window.print() : onOpenModal(page === "Sales" ? "sale" : page === "Branches" ? "branch" : "expense")} disabled={page === "Reports" && (dailySalesLoading || Boolean(dailySalesError))}>{t(buttonLabelKey)}</Button>} />
     {page === "Reports" && <section className="metrics-grid report-metrics">
       <MetricCard title={t("Revenue this month")} value={formatMoney(Number(summary.revenue || 0))} change={t("Live")} note={t("selected branch")} icon={CircleDollarSign} tone="green" />
@@ -1213,6 +1323,20 @@ function GenericPage({ page, workspace, onOpenModal, onSaveSettings, onAssignBra
         ? <TeamMembersTable members={filteredTeam} branches={workspace.branches} onAssignBranch={onAssignBranch} onEdit={onEditMember} disabled={!teamManagementAvailable} />
         : <SalesTable rows={filtered} currency={workspace.organization.currency} showSalesDetails={page === "Sales"} emptyMessage={page === "Sales" ? "No sales recorded for this date." : undefined} onVoidSale={page === "Sales" ? onVoidSale : undefined} onDeleteSale={page === "Sales" ? onDeleteSale : undefined} busy={busy} />}
       <div className="pagination"><span>{t("Showing")} <strong>{visibleCount ? `1–${visibleCount.toLocaleString(locale)}` : "0"}</strong> {t("of")} <strong>{rowsCount.toLocaleString(locale)}</strong> {t("records")}</span></div>
+    </section>}
+    {page === "Users" && <section className="panel table-panel data-table-panel customer-admin-panel">
+      <div className="panel-heading"><div><h2>{t("Customers")}</h2><p>{t("{count} customer accounts", { count: filteredCustomers.length })}</p></div></div>
+      <div className="table-scroll"><table><thead><tr><th>{t("Customer")}</th><th>{t("Email")}</th><th>{t("Phone")}</th><th>{t("Branch")}</th><th>{t("Account")}</th><th>{t("Actions")}</th></tr></thead><tbody>
+        {filteredCustomers.map((customer) => <tr key={customer.id}>
+          <td className="strong-cell">{customer.name}</td>
+          <td>{customer.email || "-"}</td>
+          <td>{customer.phone || "-"}</td>
+          <td>{workspace.branches.find((branch) => branch.id === customer.branch_id)?.name || t("All branches")}</td>
+          <td><span className={`status-pill ${customer.auth_user_id ? "completed" : "pending"}`}><i />{t(customer.auth_user_id ? "Linked" : "Sales only")}</span></td>
+          <td><div className="inventory-row-actions"><button type="button" className="inventory-adjust-button" disabled={busy} onClick={() => onEditCustomer(customer)}>{t("Edit")}</button><button type="button" className="inventory-delete-button" disabled={busy} onClick={() => onDeleteCustomer(customer)}>{t("Delete")}</button></div></td>
+        </tr>)}
+      </tbody></table></div>
+      {filteredCustomers.length === 0 && <p className="empty-note">{t("No customers found.")}</p>}
     </section>}
   </div>;
 }
@@ -1391,6 +1515,40 @@ function Modal({ type, record, branches = [], products = [], branchId, onClose, 
   </form></div>;
 }
 
+function CustomerModal({ record, branches, onClose, onSave, error, busy }) {
+  const { t } = useLanguage();
+  const [values, setValues] = useState({
+    fullName: record?.name || "",
+    email: record?.email || "",
+    phone: record?.phone || "",
+    address: record?.address || "",
+    branchId: record?.branch_id || "",
+    password: "",
+  });
+  const set = (field) => (event) => setValues((current) => ({
+    ...current,
+    [field]: event.target.value,
+  }));
+  return <div className="modal-backdrop" role="presentation"><form className="modal-card" onSubmit={(event) => {
+    event.preventDefault();
+    onSave(values);
+  }}>
+    <div className="modal-heading"><div><span className="eyebrow">{record ? t("MANAGE CUSTOMER") : t("NEW CUSTOMER")}</span><h2>{record ? t("Edit customer") : t("Add customer")}</h2></div><button type="button" className="icon-button" onClick={onClose} aria-label={t("Close")} disabled={busy}><X size={18} /></button></div>
+    <div className="form-row">
+      <label className="form-field"><span>{t("Full name")}</span><input value={values.fullName} onChange={set("fullName")} required maxLength={160} /></label>
+      <label className="form-field"><span>{t("Email")}</span><input type="email" value={values.email} onChange={set("email")} required maxLength={254} /></label>
+    </div>
+    <div className="form-row">
+      <label className="form-field"><span>{t("Phone")}</span><input value={values.phone} onChange={set("phone")} maxLength={40} /></label>
+      <label className="form-field"><span>{t("Preferred branch")}</span><select value={values.branchId} onChange={set("branchId")}><option value="">{t("Any branch")}</option>{branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}</select></label>
+    </div>
+    {!record && <label className="form-field"><span>{t("Password")}</span><input type="password" value={values.password} onChange={set("password")} required minLength={8} autoComplete="new-password" /></label>}
+    <label className="form-field"><span>{t("Address")}</span><textarea value={values.address} onChange={set("address")} maxLength={240} rows={3} /></label>
+    {error && <p className="form-error" role="alert">{t(error)}</p>}
+    <div className="modal-actions"><Button type="button" variant="outline" onClick={onClose} disabled={busy}>{t("Cancel")}</Button><Button type="submit" disabled={busy}>{busy ? t("Saving...") : record ? t("Save customer") : t("Create customer")}</Button></div>
+  </form></div>;
+}
+
 function TeamMemberModal({ type, record, branches, onClose, onSave, onRemove, error, busy }) {
   const { t } = useLanguage();
   const isInvite = type === "user";
@@ -1455,116 +1613,8 @@ function TeamMemberModal({ type, record, branches, onClose, onSave, onRemove, er
   </div>;
 }
 
-function PublicCustomerCatalog({
-  organizations,
-  organizationsLoading,
-  organizationId,
-  onOrganizationChange,
-  storefront,
-  storefrontLoading,
-  storefrontError,
-  branchId,
-  onBranchChange,
-  cart,
-  onQuantityChange,
-  onContinueToAccount,
-  orderReady,
-}) {
-  const { t, locale } = useLanguage();
-  const [categoryFilter, setCategoryFilter] = useState("Phones");
-  const [brandFilter, setBrandFilter] = useState("All brands");
-  const [storageFilter, setStorageFilter] = useState("All storage");
-  const [search, setSearch] = useState("");
-  const products = storefront?.products || [];
-  const categories = [...new Set(products.map((product) => product.category).filter(Boolean))]
-    .sort((left, right) => left.localeCompare(right));
-  const brands = [...new Set(products
-    .filter((product) => categoryFilter === "All items" || product.category === categoryFilter)
-    .map(getCustomerBrand)
-    .filter(Boolean))]
-    .sort((left, right) => left.localeCompare(right));
-  const branchName = storefront?.branches.find((branch) => branch.id === branchId)?.name || "";
-  const branchStock = (product) => product.branchStocks.find((branch) => branch.branchId === branchId)?.quantity || 0;
-  const brandProducts = products.filter((product) =>
-    (categoryFilter === "All items" || product.category === categoryFilter)
-    && (brandFilter === "All brands" || getCustomerBrand(product) === brandFilter));
-  const storageOptions = getCatalogStorageOptions(brandProducts);
-  const visibleProducts = products
-    .filter((product) => {
-      const matchesCategory = categoryFilter === "All items" || product.category === categoryFilter;
-      const matchesBrand = brandFilter === "All brands" || getCustomerBrand(product) === brandFilter;
-      const matchesStorage = storageFilter === "All storage" || Number(product.storageGb) === Number(storageFilter);
-      const searchableText = [product.name, product.brand, getCustomerBrand(product), product.model, product.category, product.deviceColor, product.storageGb ? `${product.storageGb} GB` : ""]
-        .filter(Boolean).join(" ").toLocaleLowerCase();
-      return matchesCategory && matchesBrand && matchesStorage && (!search.trim() || searchableText.includes(search.trim().toLocaleLowerCase()));
-    })
-    .sort((left, right) => Number(branchStock(right) > 0) - Number(branchStock(left) > 0) || left.name.localeCompare(right.name));
-
-  useEffect(() => {
-    setCategoryFilter(products.some((product) => product.category === "Phones") ? "Phones" : "All items");
-    setBrandFilter("All brands");
-    setStorageFilter("All storage");
-    setSearch("");
-  }, [storefront]);
-
-  return <section className="public-storefront-panel">
-    <header className="public-storefront-header">
-      <Logo />
-      <div className="public-storefront-brand"><strong>{storefront?.organization.name || t("Mobile phone shop")}</strong><span>{t("Shop phones from your local branch")}</span></div>
-      <LanguagePicker className="topbar-language" />
-    </header>
-    <div className="public-storefront-hero">
-      <div><span className="customer-shop-eyebrow"><Sparkles size={14} />{t("WELCOME TO RODAS")}</span><h1>{t("Find your next phone")}</h1><p>{t("Compare phones by brand, check branch stock, and send a request online.")}</p></div>
-      <div className="public-storefront-hero-art" aria-hidden="true"><ShoppingBag size={60} strokeWidth={1.2} /></div>
-    </div>
-    <div className="public-catalog-heading"><div><span className="eyebrow">{t("SHOP THE CATALOG")}</span><h2>{t("Featured mobile phones")}</h2><p>{t("Choose your store and pickup branch to see local availability.")}</p></div><span className="public-product-count">{products.length.toLocaleString(locale)} {t("products")}</span></div>
-    <div className="public-store-selectors">
-      <label className="form-field"><span>{t("Store")}</span><select value={organizationId} onChange={(event) => onOrganizationChange(event.target.value)} disabled={organizationsLoading || !organizations.length}><option value="">{t(organizationsLoading ? "Loading stores..." : "Select a store")}</option>{organizations.map((organization) => <option key={organization.id} value={organization.id}>{organization.name}</option>)}</select></label>
-      <label className="form-field"><span>{t("Pickup branch")}</span><select value={branchId} onChange={(event) => onBranchChange(event.target.value)} disabled={!storefront?.branches.length}><option value="">{t("Select branch")}</option>{storefront?.branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}</select></label>
-    </div>
-    {storefrontError && <p className="form-error public-store-error" role="alert">{t(storefrontError)}</p>}
-    {organizations.length > 0 && <label className="public-catalog-search"><Search size={16} /><input type="search" aria-label={t("Search the store")} placeholder={t("Search products, brand or model")} value={search} onChange={(event) => setSearch(event.target.value)} /><span>{t("{count} products", { count: visibleProducts.length.toLocaleString(locale) })}</span></label>}
-    {categories.length > 0 && <div className="customer-category-list" aria-label={t("Filter by category")}>
-      {["All items", ...categories].map((category) => <button key={category} type="button" className={categoryFilter === category ? "active" : ""} aria-pressed={categoryFilter === category} onClick={() => { setCategoryFilter(category); setBrandFilter("All brands"); setStorageFilter("All storage"); }}>{t(category)}</button>)}
-    </div>}
-    {brands.length > 0 && <div className="public-brand-filter"><span>{t("Browse by brand")}</span><div className="customer-category-list customer-brand-list" aria-label={t("Filter by brand")}>
-      {["All brands", ...brands].map((brand) => <button key={brand} type="button" className={brandFilter === brand ? "active" : ""} aria-pressed={brandFilter === brand} onClick={() => { setBrandFilter(brand); setStorageFilter("All storage"); }}>{t(brand)}</button>)}
-    </div></div>}
-    <div className="customer-catalog-filter-row public-catalog-filter-row">
-      <div className="customer-catalog-selection">
-        <strong>{brandFilter === "All brands" ? t("Browse all phones") : t("{brand} phones", { brand: brandFilter })}</strong>
-        <span>{t("Compare model, storage, and color before choosing.")}</span>
-      </div>
-      {storageOptions.length > 0 && <label className="customer-storage-picker"><span>{t("Storage capacity")}</span><select aria-label={t("Filter by storage")} value={storageFilter} onChange={(event) => setStorageFilter(event.target.value)}><option value="All storage">{t("All storage")}</option>{storageOptions.map((storage) => <option key={storage} value={storage}>{storage} GB</option>)}</select></label>}
-    </div>
-    {storefrontLoading && <div className="public-store-loading" role="status">{t("Loading products...")}</div>}
-    {!storefrontLoading && storefront && <div className="public-product-grid">
-      {visibleProducts.map((product) => {
-        const stock = branchStock(product);
-        const item = cart.find((entry) => entry.id === product.id);
-        return <article className="public-product-card" key={product.id}>
-          <div className={`public-product-image ${product.color}`}><ProductArtwork product={product} variant="catalog" /><span className="public-product-brand">{getCustomerBrand(product) || t(product.category)}</span><span className={`customer-stock-badge${stock < 1 ? " sold-out" : ""}`}>{stock > 0 ? t("In stock") : t("Sold out")}</span></div>
-          <div className="public-product-copy"><h3>{product.name}</h3><ProductSpecifications product={product} /><div className="public-product-meta"><strong>{money(product.price, storefront.organization.currency, locale)}</strong><span>{stock > 0 ? t("{count} available", { count: stock.toLocaleString(locale) }) : t("Currently unavailable")}</span></div>
-            {item
-              ? <div className="customer-quantity-controls"><button type="button" aria-label={t("Decrease quantity")} onClick={() => onQuantityChange(product, -1)}><Minus size={15} /></button><strong>{item.quantity.toLocaleString(locale)}</strong><button type="button" aria-label={t("Increase quantity")} onClick={() => onQuantityChange(product, 1)} disabled={stock < 1 || item.quantity >= stock || item.quantity >= 99}><Plus size={15} /></button></div>
-              : <button type="button" className="customer-add-button" onClick={() => onQuantityChange(product, 1)} disabled={!branchId || stock < 1}><Plus size={15} />{t("Add to order")}</button>}
-          </div>
-        </article>;
-      })}
-    </div>}
-    {!storefrontLoading && storefront && !products.length && <div className="customer-catalog-empty"><span><Package size={24} /></span><strong>{t("The store has no active products available right now.")}</strong><p>{t("Please check back soon or contact the store for help.")}</p></div>}
-    {!storefrontLoading && products.length > 0 && !visibleProducts.length && <div className="customer-catalog-empty"><span><Search size={24} /></span><strong>{t("No products found")}</strong><p>{t("Try another search or clear your filters to see the full catalog.")}</p><button type="button" onClick={() => { setCategoryFilter("All items"); setBrandFilter("All brands"); setStorageFilter("All storage"); setSearch(""); }}>{t("Clear filters")}</button></div>}
-    {cart.length > 0 && <div className="public-order-continue">
-      <div><ShoppingCart size={17} /><strong>{t("Your order")}</strong><span>{t("{count} items", { count: cart.reduce((total, item) => total + item.quantity, 0).toLocaleString(locale) })}</span></div>
-      <p>{branchName ? t("Pickup at {branch}", { branch: branchName }) : t("Select a pickup branch to continue.")}</p>
-      <Button onClick={onContinueToAccount} disabled={!branchId || !orderReady}>{t("Continue to account")}</Button>
-      {!orderReady && <small>{t("Review availability for this branch before continuing.")}</small>}
-    </div>}
-  </section>;
-}
-
-function AuthPage({ onPrepareOrder }) {
-  const { t, locale } = useLanguage();
+function AuthPage() {
+  const { t } = useLanguage();
   const [mode, setMode] = useState("register");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -1578,17 +1628,16 @@ function AuthPage({ onPrepareOrder }) {
   const [storefront, setStorefront] = useState(null);
   const [storefrontLoading, setStorefrontLoading] = useState(false);
   const [storefrontError, setStorefrontError] = useState("");
-  const [guestCart, setGuestCart] = useState([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const authPanelRef = useRef(null);
-  const guestBranchStock = (product) => product.branchStocks.find((branch) => branch.branchId === branchId)?.quantity || 0;
-  const orderReady = guestCart.length > 0 && guestCart.every((item) => guestBranchStock(item) >= item.quantity);
-  const guestSubtotal = guestCart.reduce((total, item) => total + item.price * item.quantity, 0);
 
   useEffect(() => {
     let active = true;
-    listCustomerSignupOrganizations().then((items) => {
+    withTimeout(
+      listCustomerSignupOrganizations(),
+      10000,
+      t("Loading stores took too long. Check your connection or Supabase configuration."),
+    ).then((items) => {
       if (!active) return;
       setOrganizations(items);
       if (items.length === 1) setOrganizationId(items[0].id);
@@ -1602,7 +1651,7 @@ function AuthPage({ onPrepareOrder }) {
   }, [t]);
 
   useEffect(() => {
-    if (!organizationId) {
+    if (mode !== "register" || !organizationId) {
       setStorefront(null);
       setStorefrontLoading(false);
       return undefined;
@@ -1610,7 +1659,11 @@ function AuthPage({ onPrepareOrder }) {
     let active = true;
     setStorefrontLoading(true);
     setStorefrontError("");
-    loadPublicCustomerStorefront(organizationId).then((nextStorefront) => {
+    withTimeout(
+      loadPublicCustomerStorefront(organizationId),
+      10000,
+      t("Loading this store took too long. Check your connection or Supabase configuration."),
+    ).then((nextStorefront) => {
       if (!active) return;
       if (!nextStorefront.branches.length) {
         throw new Error(t("This store has no active pickup branches yet."));
@@ -1628,29 +1681,13 @@ function AuthPage({ onPrepareOrder }) {
       if (active) setStorefrontLoading(false);
     });
     return () => { active = false; };
-  }, [organizationId, t]);
+  }, [mode, organizationId, t]);
 
   const changeOrganization = (nextOrganizationId) => {
     setOrganizationId(nextOrganizationId);
     setBranchId("");
     setStorefront(null);
-    setGuestCart([]);
     setError("");
-  };
-  const updateGuestQuantity = (product, delta) => setGuestCart((items) => {
-    const current = items.find((item) => item.id === product.id);
-    const nextQuantity = (current?.quantity || 0) + delta;
-    if (nextQuantity < 0 || nextQuantity > 99 || (delta > 0 && nextQuantity > guestBranchStock(product))) return items;
-    return nextQuantity === 0
-      ? items.filter((item) => item.id !== product.id)
-      : current
-        ? items.map((item) => item.id === product.id ? { ...item, quantity: nextQuantity } : item)
-        : [...items, { ...product, quantity: 1 }];
-  });
-  const continueToAccount = () => {
-    setMode("register");
-    setError("");
-    authPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
 
   const submit = async (event) => {
@@ -1668,14 +1705,6 @@ function AuthPage({ onPrepareOrder }) {
           throw new Error(t("Choose an active pickup branch before creating your account."));
         }
       }
-      if (guestCart.length && !orderReady) {
-        throw new Error(t("Some items are not available in the selected branch. Update your order before continuing."));
-      }
-      onPrepareOrder?.(guestCart.length ? {
-        organizationId,
-        branchId,
-        items: guestCart.map(({ id, quantity }) => ({ id, quantity })),
-      } : null);
       if (mode === "register") {
         await createCustomerAccount({
           email: email.trim(),
@@ -1683,6 +1712,7 @@ function AuthPage({ onPrepareOrder }) {
           fullName: fullName.trim(),
           phone: phone.trim(),
           organizationId,
+          branchId,
         });
         const { error: signInError } = await supabase.auth.signInWithPassword({
           email: email.trim(),
@@ -1714,56 +1744,33 @@ function AuthPage({ onPrepareOrder }) {
     }
   };
 
-  return <main className="auth-shell public-auth-shell"><div className="public-storefront-layout">
-  <PublicCustomerCatalog
-    organizations={organizations}
-    organizationsLoading={organizationsLoading}
-    organizationId={organizationId}
-    onOrganizationChange={changeOrganization}
-    storefront={storefront}
-    storefrontLoading={storefrontLoading}
-    storefrontError={storefrontError}
-    branchId={branchId}
-    onBranchChange={setBranchId}
-    cart={guestCart}
-    onQuantityChange={updateGuestQuantity}
-    onContinueToAccount={continueToAccount}
-    orderReady={orderReady}
-  />
-  <section className="auth-card public-auth-card" ref={authPanelRef}>
-  <span className="eyebrow">{t(mode === "register" ? "CUSTOMER ACCOUNT" : "RODAS WORKSPACE")}</span>
-  <h1>{t(mode === "register" ? "Create your customer account" : "Welcome back")}</h1>
-  <p>{t(mode === "register" ? "Register to browse products, send order requests to a branch, and track your purchases." : "Admins and staff sign in here with the email and password assigned to their Rodas account. Your role and branch dashboard load automatically.")}</p>
-    <div className="public-auth-tabs" role="tablist" aria-label={t("Account access")}>
-      <button type="button" role="tab" aria-selected={mode === "register"} className={mode === "register" ? "selected" : ""} onClick={() => { setMode("register"); setError(""); }}>{t("Create account")}</button>
-      <button type="button" role="tab" aria-selected={mode === "login"} className={mode === "login" ? "selected" : ""} onClick={() => { setMode("login"); setError(""); }}>{t("Sign in")}</button>
-    </div>
-    {guestCart.length > 0 && <div className="guest-order-summary">
-      <div className="guest-order-summary-title"><ShoppingCart size={16} /><strong>{t("Your order request")}</strong><span>{t("{count} items", { count: guestCart.reduce((total, item) => total + item.quantity, 0).toLocaleString(locale) })}</span></div>
-      <p>{t("Pickup at")} <strong>{storefront?.branches.find((branch) => branch.id === branchId)?.name || t("Select branch")}</strong></p>
-      {guestCart.map((item) => {
-        const available = guestBranchStock(item);
-        return <div className="guest-order-line" key={item.id}><span><strong>{item.name}</strong><small>{item.quantity} × {money(item.price, storefront?.organization.currency || "ETB", locale)}{available < item.quantity ? ` · ${t("Only {count} available", { count: available })}` : ""}</small></span><button type="button" aria-label={t("Remove item")} onClick={() => updateGuestQuantity(item, -item.quantity)}><X size={15} /></button></div>;
-      })}
-      <div className="guest-order-total"><span>{t("Estimated subtotal")}</span><strong>{money(guestSubtotal, storefront?.organization.currency || "ETB", locale)}</strong></div>
-      <small>{t("Sign in to send this request. The branch confirms availability before the order is final.")}</small>
-    </div>}
-    <form onSubmit={submit}>
-    {mode === "register" && <>
-      <label className="form-field"><span>{t("Full name")}</span><input autoComplete="name" required maxLength={160} value={fullName} onChange={(event) => setFullName(event.target.value)} /></label>
-      <label className="form-field"><span>{t("Store")}</span><select required value={organizationId} onChange={(event) => changeOrganization(event.target.value)} disabled={organizationsLoading || !organizations.length}><option value="">{t(organizationsLoading ? "Loading stores..." : "Select a store")}</option>{organizations.map((organization) => <option key={organization.id} value={organization.id}>{organization.name}</option>)}</select></label>
-      <label className="form-field"><span>{t("Preferred branch")}</span><select required value={branchId} onChange={(event) => setBranchId(event.target.value)} disabled={!storefront?.branches.length}><option value="">{t("Select branch")}</option>{storefront?.branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}</select></label>
-      <label className="form-field"><span>{t("Phone (optional)")}</span><input type="tel" autoComplete="tel" maxLength={40} value={phone} onChange={(event) => setPhone(event.target.value)} /></label>
-    </>}
-    <label className="form-field"><span>{t("Email")}</span><input type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} /></label>
-    <label className="form-field"><span>{t(mode === "register" ? "Password (at least 8 characters)" : "Password")}</span><input type="password" autoComplete={mode === "register" ? "new-password" : "current-password"} minLength={mode === "register" ? 8 : undefined} required value={password} onChange={(event) => setPassword(event.target.value)} /></label>
-    {mode === "register" && <label className="form-field"><span>{t("Confirm password")}</span><input type="password" autoComplete="new-password" minLength={8} required value={confirmPassword} onChange={(event) => setConfirmPassword(event.target.value)} /></label>}
-      {error && <p className="form-error" role="alert">{error}</p>}
-    <Button type="submit" disabled={busy || (mode === "register" && (organizationsLoading || !storefront?.branches.length))}>{busy ? t(mode === "register" ? "Creating account..." : "Signing in...") : t(mode === "register" ? "Create customer account" : "Sign in securely")}</Button>
-    </form>
-  <p className="auth-footnote">{t(mode === "register" ? "Already have an account?" : "New customer?")}{` `}<button type="button" className="text-button" onClick={() => { setMode(mode === "register" ? "login" : "register"); setError(""); }}>{t(mode === "register" ? "Sign in" : "Create account")}</button></p>
-  <p className="public-auth-staff-note">{t("Administrators and staff can sign in here with their Rodas account.")}</p>
-  </section></div></main>;
+  return <main className="auth-shell customer-auth-shell">
+    <section className="auth-card public-auth-card customer-auth-form-card customer-auth-only-form">
+        <div className="auth-card-top"><Logo /><LanguagePicker className="auth-language" /></div>
+        <span className="eyebrow">{t(mode === "register" ? "CUSTOMER ACCOUNT" : "RODAS WORKSPACE")}</span>
+        <h1>{t(mode === "register" ? "Create your customer account" : "Welcome back")}</h1>
+        <p>{t(mode === "register" ? "Register to browse products, send order requests to a branch, and track your purchases." : "Sign in to your Rodas customer, staff, or administrator account.")}</p>
+        <div className="public-auth-tabs" role="tablist" aria-label={t("Account access")}>
+          <button type="button" role="tab" aria-selected={mode === "register"} className={mode === "register" ? "selected" : ""} onClick={() => { setMode("register"); setError(""); }}>{t("Create account")}</button>
+          <button type="button" role="tab" aria-selected={mode === "login"} className={mode === "login" ? "selected" : ""} onClick={() => { setMode("login"); setError(""); }}>{t("Sign in")}</button>
+        </div>
+        <form onSubmit={submit}>
+          {mode === "register" && <>
+            <label className="form-field"><span>{t("Full name")}</span><input autoComplete="name" required maxLength={160} value={fullName} onChange={(event) => setFullName(event.target.value)} /></label>
+            <label className="form-field"><span>{t("Store")}</span><select required value={organizationId} onChange={(event) => changeOrganization(event.target.value)} disabled={organizationsLoading || !organizations.length}><option value="">{t(organizationsLoading ? "Loading stores..." : "Select a store")}</option>{organizations.map((organization) => <option key={organization.id} value={organization.id}>{organization.name}</option>)}</select></label>
+            <label className="form-field"><span>{t("Preferred branch")}</span><select required value={branchId} onChange={(event) => setBranchId(event.target.value)} disabled={!storefront?.branches.length}><option value="">{t(storefrontLoading ? "Loading branches..." : "Select branch")}</option>{storefront?.branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}</select></label>
+            <label className="form-field"><span>{t("Phone (optional)")}</span><input type="tel" autoComplete="tel" maxLength={40} value={phone} onChange={(event) => setPhone(event.target.value)} /></label>
+          </>}
+          <label className="form-field"><span>{t("Email")}</span><input type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} /></label>
+          <label className="form-field"><span>{t(mode === "register" ? "Password (at least 8 characters)" : "Password")}</span><input type="password" autoComplete={mode === "register" ? "new-password" : "current-password"} minLength={mode === "register" ? 8 : undefined} required value={password} onChange={(event) => setPassword(event.target.value)} /></label>
+          {mode === "register" && <label className="form-field"><span>{t("Confirm password")}</span><input type="password" autoComplete="new-password" minLength={8} required value={confirmPassword} onChange={(event) => setConfirmPassword(event.target.value)} /></label>}
+          {mode === "register" && storefrontError && <p className="form-error" role="alert">{t(storefrontError)}</p>}
+          {error && <p className="form-error" role="alert">{t(error)}</p>}
+          <Button type="submit" disabled={busy || (mode === "register" && (organizationsLoading || !storefront?.branches.length))}>{busy ? t(mode === "register" ? "Creating account..." : "Signing in...") : t(mode === "register" ? "Create customer account" : "Sign in securely")}</Button>
+        </form>
+        <p className="auth-footnote">{t(mode === "register" ? "Already have an account?" : "New customer?")}{` `}<button type="button" className="text-button" onClick={() => { setMode(mode === "register" ? "login" : "register"); setError(""); }}>{t(mode === "register" ? "Sign in" : "Create account")}</button></p>
+    </section>
+  </main>;
 }
 
 function PasswordSetupPage() {
@@ -1826,7 +1833,6 @@ function App() {
   const sessionUserId = useRef(null);
   const [workspace, setWorkspace] = useState(null);
   const [customerPortal, setCustomerPortal] = useState(null);
-  const [pendingCustomerOrder, setPendingCustomerOrder] = useState(null);
   const [branchId, setBranchId] = useState(null);
   const [selectedCustomerId, setSelectedCustomerId] = useState("");
   const [busy, setBusy] = useState(false);
@@ -1842,6 +1848,11 @@ function App() {
   useEffect(() => {
     if (!isSupabaseConfigured) return undefined;
     let active = true;
+    const loadingWatchdog = window.setTimeout(() => {
+      if (!active) return;
+      setLoading(false);
+      setError((current) => current || "Checking your sign-in took too long. Refresh the page and try again.");
+    }, 10000);
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, nextSession) => {
       if (active) {
         const nextUserId = nextSession?.user?.id || null;
@@ -1856,7 +1867,8 @@ function App() {
         setSession(nextSession);
       }
     });
-    supabase.auth.getSession().then(({ data, error: sessionError }) => {
+    withTimeout(supabase.auth.getSession(), 8000, "Checking your sign-in took too long. Refresh the page and try again.")
+      .then(({ data, error: sessionError }) => {
       if (!active) return;
       if (sessionError) setError(sessionError.message);
       sessionUserId.current = data.session?.user?.id || null;
@@ -1864,12 +1876,15 @@ function App() {
       setWorkspace(null);
       setCustomerPortal(null);
       setLoading(false);
-    }).catch((sessionError) => {
-      if (active) setError(sessionError.message || "Unable to check your sign-in status.");
-      if (active) setLoading(false);
-    });
+      window.clearTimeout(loadingWatchdog);
+      }).catch((sessionError) => {
+        if (active) setError(sessionError.message || "Unable to check your sign-in status.");
+        if (active) setLoading(false);
+        if (active) window.clearTimeout(loadingWatchdog);
+      });
     return () => {
       active = false;
+      window.clearTimeout(loadingWatchdog);
       subscription.unsubscribe();
     };
   }, []);
@@ -1883,10 +1898,19 @@ function App() {
     let active = true;
     setLoading(true);
     setError("");
+    const loadingWatchdog = window.setTimeout(() => {
+      if (!active) return;
+      setLoading(false);
+      setError((current) => current || "Loading your workspace took too long. Refresh the page and try again.");
+    }, 20000);
     (async () => {
       if (session.user.user_metadata?.account_type === "customer") {
         try {
-          const nextCustomerPortal = await loadCustomerPortal();
+          const nextCustomerPortal = await withTimeout(
+            loadCustomerPortal(),
+            15000,
+            "Loading your customer account took too long. Check your connection and try again.",
+          );
           if (!active) return;
           setCustomerPortal(nextCustomerPortal);
           setWorkspace(null);
@@ -1895,14 +1919,20 @@ function App() {
           if (!active) return;
           setError(customerPortalLoadErrorMessage(loadError));
         } finally {
-          if (active) setLoading(false);
+          if (active) {
+            window.clearTimeout(loadingWatchdog);
+            setLoading(false);
+          }
         }
         return;
       }
 
-      setPendingCustomerOrder(null);
       try {
-        const nextWorkspace = await loadWorkspace(userId, branchId);
+        const nextWorkspace = await withTimeout(
+          loadWorkspace(userId, branchId),
+          15000,
+          "Loading your workspace took too long. Check your connection or Supabase configuration and try again.",
+        );
         if (!active) return;
         nextWorkspace.profile.organization_name = nextWorkspace.organization.name;
         setWorkspace(nextWorkspace);
@@ -1910,21 +1940,21 @@ function App() {
         setBranchId(nextWorkspace.branchId);
         setError("");
       } catch (loadError) {
-        try {
-          const nextCustomerPortal = await loadCustomerPortal();
-          if (!active) return;
-          setCustomerPortal(nextCustomerPortal);
-          setWorkspace(null);
-          setError("");
-        } catch (portalError) {
-          if (!active) return;
-          setError(`${workspaceLoadErrorMessage(loadError)} Customer portal lookup failed: ${customerPortalLoadErrorMessage(portalError)}`);
-        }
+        if (!active) return;
+        setCustomerPortal(null);
+        setWorkspace(null);
+        setError(workspaceLoadErrorMessage(loadError));
       } finally {
-        if (active) setLoading(false);
+        if (active) {
+          window.clearTimeout(loadingWatchdog);
+          setLoading(false);
+        }
       }
     })();
-    return () => { active = false; };
+    return () => {
+      active = false;
+      window.clearTimeout(loadingWatchdog);
+    };
   }, [session?.user?.id, branchId]);
 
   const runOperation = async (operation, successMessage, refreshBranchId = branchId) => {
@@ -2002,6 +2032,15 @@ function App() {
     }
   };
   const saveModal = (values) => {
+    if (modal?.type === "customer") {
+      return runOperation(() => createManagedCustomer(values), `Customer account created. Email: ${values.email.trim()}.`);
+    }
+    if (modal?.type === "editCustomer") {
+      return runOperation(() => updateManagedCustomer({
+        customerId: modal.record.id,
+        ...values,
+      }), "Customer account updated successfully.");
+    }
     if (modal?.type === "user") {
       return runOperation(() => inviteTeamMember(values), `Staff account created. Email: ${values.email.trim()}. The administrator assigned the password entered in the form.`);
     }
@@ -2012,6 +2051,14 @@ function App() {
       return runOperation(() => updateTeamMember({ userId: modal.record.id, ...values }), "Team member updated successfully.");
     }
     if (modal?.type === "product") {
+      if (!values.branchId) {
+        setError("Select a branch before adding the product.");
+        return false;
+      }
+      if (!values.name?.trim()) {
+        setError("Product name is required.");
+        return false;
+      }
       return runOperation(() => createProduct({
         organizationId: workspace.profile.organization_id,
         branchId: values.branchId,
@@ -2075,6 +2122,10 @@ function App() {
   const removeMember = () => {
     if (!modal?.record || !window.confirm(t("Remove {name} from this workspace?", { name: modal.record.full_name || modal.record.email }))) return;
     return runOperation(() => removeTeamMember({ userId: modal.record.id }), "Team member removed successfully.");
+  };
+  const deleteCustomer = (customer) => {
+    if (!window.confirm(t("Delete customer account confirmation", { name: customer.name }))) return;
+    return runOperation(() => deleteManagedCustomer({ customerId: customer.id }), "Customer account deleted successfully.");
   };
   const saveSettings = ({
     name,
@@ -2147,6 +2198,7 @@ function App() {
     setPage("Sales");
   };
   const permanentlyDeleteInventoryProduct = (product) => {
+    if (!window.confirm(t("Permanent delete product confirmation", { name: product.name }))) return false;
     return runOperation(
       () => deleteProductPermanently(product.id),
       ({ cleanupError }) => cleanupError
@@ -2186,15 +2238,13 @@ function App() {
   };
 
   if (loading) return <main className="auth-shell"><div className="auth-card"><div className="auth-card-top"><Logo /><LanguagePicker className="auth-language" /></div><p>{t("Loading your workspace...")}</p></div></main>;
-  if (!session) return <AuthPage onPrepareOrder={setPendingCustomerOrder} />;
+  if (!session) return <AuthPage />;
   if (session.user.user_metadata?.team_invite_token && !session.user.user_metadata?.staff_password_set) return <PasswordSetupPage />;
   if (customerPortal) return <CustomerPortal
     portal={customerPortal}
     busy={busy}
     error={error}
     toast={toast}
-    initialOrderDraft={pendingCustomerOrder}
-    onOrderDraftConsumed={() => setPendingCustomerOrder(null)}
     onSignOut={() => supabase.auth.signOut()}
     onRefresh={() => runCustomerOperation(() => Promise.resolve(), null)}
     onPlaceOrder={({ branchId: orderBranchId, items, note, paymentMethod }) => runCustomerOperation(
@@ -2253,10 +2303,12 @@ function App() {
         }} currency={organization.currency} canRestock={canRestock} isAdmin={profile.role === "admin"} busy={busy} />
         : activePage === "Products" ? <ProductPage products={products} customers={customers} customerId={selectedCustomerId} setCustomerId={setSelectedCustomerId} branchId={branchId} onOpenModal={() => { setError(""); setModal({ type: "product" }); }} onUpdateProductImage={updateProductPhoto} onArchiveProduct={archiveCatalogProduct} cart={cart} addToCart={addToCart} removeFromCart={removeFromCart} updateCartUnitPrice={updateCartUnitPrice} onAddNewSaleProduct={addNewSaleProduct} onCheckout={checkout} searchQuery={globalSearch} taxRate={organization.tax_rate} currency={organization.currency} paymentMethod={paymentMethod} setPaymentMethod={setPaymentMethod} busy={busy} canSell={canSell} canManageProducts={canManageProducts} canArchiveProducts={profile.role === "admin"} />
         : activePage === "Orders" ? <OrdersPage orders={workspace.orders} currency={organization.currency} onUpdate={updateOrder} onReviewPayment={reviewOrderPayment} busy={busy} />
-            : <GenericPage key={activePage} page={activePage} workspace={workspace} onOpenModal={openModal} onAssignBranch={(record) => { setError(""); setModal({ type: "assignBranch", record }); }} onEditMember={(record) => { setError(""); setModal({ type: "editUser", record }); }} onVoidSale={profile.role === "admin" ? voidCompletedSale : undefined} onDeleteSale={profile.role === "admin" ? permanentlyDeleteSale : undefined} onSaveSettings={saveSettings} busy={busy} />}
+            : <GenericPage key={activePage} page={activePage} workspace={workspace} onOpenModal={openModal} onAssignBranch={(record) => { setError(""); setModal({ type: "assignBranch", record }); }} onEditMember={(record) => { setError(""); setModal({ type: "editUser", record }); }} onEditCustomer={(record) => { setError(""); setModal({ type: "editCustomer", record }); }} onDeleteCustomer={deleteCustomer} onVoidSale={profile.role === "admin" ? voidCompletedSale : undefined} onDeleteSale={profile.role === "admin" ? permanentlyDeleteSale : undefined} onSaveSettings={saveSettings} busy={busy} />}
     </main>
     <MobileNavigation page={activePage} onNavigate={setPage} allowedPages={allowedPages} />
-    {modal && (["user", "assignBranch", "editUser"].includes(modal.type)
+    {modal && (modal.type === "customer" || modal.type === "editCustomer"
+      ? <CustomerModal key={`${modal.type}-${modal.record?.id || "new"}`} record={modal.record} branches={branches} onClose={() => setModal(null)} onSave={saveModal} error={error} busy={busy} />
+      : ["user", "assignBranch", "editUser"].includes(modal.type)
       ? <TeamMemberModal key={`${modal.type}-${modal.record?.id || "new"}`} type={modal.type} record={modal.record} branches={branches} onClose={() => setModal(null)} onSave={saveModal} onRemove={removeMember} error={error} busy={busy} />
       : modal.type === "sale" ? <SaleModal branches={branches} products={products} customers={customers} branchId={branchId} taxRate={organization.tax_rate} currency={organization.currency} onClose={() => setModal(null)} onSave={saveModal} error={error} busy={busy} />
       : <Modal type={modal.type} record={modal.record} branches={branches} products={products} branchId={branchId} onClose={() => setModal(null)} onSave={saveModal} busy={busy} error={error} />)}

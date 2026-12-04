@@ -19,7 +19,13 @@
    `202611300001_product_images.sql`, followed by
    `202611300002_sale_price_overrides.sql`, followed by
    `202611300003_quick_sale_products.sql`, followed by
-   `202611300004_product_archive.sql`.
+   `202611300004_product_archive.sql`, followed by
+   `202611300005_permanent_product_delete.sql`,
+   `202612010001_admin_void_sales.sql`,
+   `202612010002_admin_permanent_sale_delete.sql`,
+   `202612010003_public_customer_storefront.sql`,
+   `202612030001_customer_preferred_branch.sql`, and
+   `202612030002_product_delete_preserve_history.sql`.
    For an existing project, apply only migrations that have not already run;
    do not rerun earlier migrations blindly. Apply migrations to the project
    used by both the frontend and Edge Function. The
@@ -47,6 +53,11 @@
    remove products from the active catalog without erasing their sales or
    inventory history. The Reports page provides a selected-day phone count,
    sale times, sellers, totals, and gross profit and can be printed.
+   The product-delete-history migration lets administrators permanently
+   remove products and current stock while retaining sales, customer orders,
+   inventory movements, transfers, and serial history with product-name
+   snapshots. Resolve open customer orders, active transfers, and reserved or
+   in-transit serials before deleting a product.
    The files are in `database/migrations/`, not the Supabase CLI's default
    migration folder. In the dashboard SQL Editor, open each missing file and
    run its full contents in filename order. Deploying the Edge Function does
@@ -90,8 +101,13 @@
    the signed-in customer's profile directly in the database. The
    `202611280003_customer_portal_store_details.sql` migration returns that
    profile and its store details through one secured RPC, without depending on
-   a separate organization lookup. Neither migration requires email
-   verification or a particular Edge Function version.
+   a separate organization lookup. The
+   `202612030001_customer_preferred_branch.sql` migration adds the customer's
+   preferred pickup branch to that RPC. This migration is an enhancement, not
+   a prerequisite for opening the customer portal: without it, the portal uses
+   the first active branch. To persist and restore a customer's preference,
+   apply the migration and deploy the current `team-members` Edge Function.
+   These migrations do not require email verification.
    The pre-login `confirm-login` action only confirms an Auth user linked to an
    existing staff profile or customer record. From the repository root in
    PowerShell, link the same project and deploy:

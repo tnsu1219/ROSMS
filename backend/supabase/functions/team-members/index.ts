@@ -282,6 +282,15 @@ Deno.serve(async (request: Request): Promise<Response> => {
         throw new RequestError(400, "Choose a valid store.");
       }
 
+      const branchId = await validateBranch(
+        service,
+        body.branchId,
+        organizationId,
+      );
+      if (!branchId) {
+        throw new RequestError(400, "Choose an active pickup branch.");
+      }
+
       const phone =
         typeof body.phone === "string" ? body.phone.trim() : "";
 
@@ -382,6 +391,22 @@ Deno.serve(async (request: Request): Promise<Response> => {
         );
       }
 
+      const { error: branchUpdateError } = await service
+        .from("customers")
+        .update({ branch_id: branchId })
+        .eq("id", customer.id)
+        .eq("organization_id", organizationId);
+      if (branchUpdateError) {
+        const { error: cleanupError } =
+            await service.auth.admin.deleteUser(createdUser.user.id);
+        throw new RequestError(
+            500,
+            cleanupError
+              ? `Customer branch could not be saved: ${branchUpdateError.message}. Auth account cleanup failed: ${cleanupError.message}`
+              : `Customer branch could not be saved: ${branchUpdateError.message}`,
+        );
+      }
+
       return json(request, 200, { success: true });
     }
 
@@ -431,6 +456,197 @@ Deno.serve(async (request: Request): Promise<Response> => {
         403,
         "Only an administrator can manage team members.",
       );
+    }
+
+    // Customer account management.
+    if (body.action === "create-customer") {
+      const fullName = requiredText(body.fullName, "Full name", 160);
+      const email = requiredText(body.email, "Email address", 254).toLowerCase();
+      const password = typeof body.password === "string" ? body.password : "";
+
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        throw new RequestError(400, "Enter a valid email address.");
+      }
+      if (password.length < 8) {
+        throw new RequestError(400, "Use at least 8 characters for the password.");
+      }
+
+      const branchId = await validateBranch(
+        service,
+        body.branchId,
+        callerProfile.organization_id,
+      );
+
+      const phone = typeof body.phone === "string" ? body.phone.trim() : "";
+      if (phone.length > 40) {
+        throw new RequestError(400, "Phone number must be no more than 40 characters.");
+      }
+
+      const { data: createdUser, error: creationError } =
+        await service.auth.admin.createUser({
+          email,
+          password,
+          email_confirm: true,
+          user_metadata: {
+            account_type: "customer",
+            organization_id: callerProfile.organization_id,
+            full_name: fullName,
+            phone,
+          },
+        });
+
+      if (creationError) {
+        throw new RequestError(
+          /already registered|already been registered/i.test(creationError.message)
+            ? 409
+            : 400,
+          /already registered|already been registered/i.test(creationError.message)
+            ? "This email is already registered."
+            : creationError.message,
+        );
+      }
+
+      if (!createdUser.user) {
+        throw new RequestError(500, "Supabase created no customer account.");
+      }
+
+      const { data: customer, error: customerError } = await service
+        .from("customers")
+        .select("id")
+        .eq("auth_user_id", createdUser.user.id)
+        .maybeSingle();
+
+      if (customerError || !customer) {
+        await service.auth.admin.deleteUser(createdUser.user.id);
+        throw new RequestError(
+          500,
+          customerError?.message ||
+            "The customer trigger did not create a matching customer profile.",
+        );
+      }
+
+      if (branchId) {
+        const { error: branchUpdateError } = await service
+          .from("customers")
+          .update({ branch_id: branchId })
+          .eq("id", customer.id)
+          .eq("organization_id", callerProfile.organization_id);
+        if (branchUpdateError) {
+          throw new RequestError(500, branchUpdateError.message);
+        }
+      }
+
+      return json(request, 200, { success: true, customerId: customer.id });
+    }
+
+    if (body.action === "update-customer") {
+      if (typeof body.customerId !== "string" || !uuidPattern.test(body.customerId)) {
+        throw new RequestError(400, "Choose a valid customer.");
+      }
+
+      const fullName = requiredText(body.fullName, "Full name", 160);
+      const email = requiredText(body.email, "Email address", 254).toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        throw new RequestError(400, "Enter a valid email address.");
+      }
+
+      const phone = typeof body.phone === "string" ? body.phone.trim() : "";
+      if (phone.length > 40) {
+        throw new RequestError(400, "Phone number must be no more than 40 characters.");
+      }
+      const address = typeof body.address === "string" ? body.address.trim() : "";
+      const branchId = await validateBranch(
+        service,
+        body.branchId,
+        callerProfile.organization_id,
+      );
+
+      const { data: customer, error: customerLookupError } = await service
+        .from("customers")
+        .select("id, auth_user_id")
+        .eq("id", body.customerId)
+        .eq("organization_id", callerProfile.organization_id)
+        .maybeSingle();
+
+      if (customerLookupError) {
+        throw new RequestError(500, customerLookupError.message);
+      }
+      if (!customer) {
+        throw new RequestError(404, "That customer is not in your organization.");
+      }
+
+      const { error: customerUpdateError } = await service
+        .from("customers")
+        .update({
+          name: fullName,
+          email,
+          phone: phone || null,
+          address: address || null,
+          branch_id: branchId,
+        })
+        .eq("id", customer.id)
+        .eq("organization_id", callerProfile.organization_id);
+
+      if (customerUpdateError) {
+        throw new RequestError(500, customerUpdateError.message);
+      }
+
+      if (customer.auth_user_id) {
+        const { error: authUpdateError } =
+          await service.auth.admin.updateUserById(customer.auth_user_id, {
+            email,
+            user_metadata: {
+              account_type: "customer",
+              organization_id: callerProfile.organization_id,
+              full_name: fullName,
+              phone,
+            },
+          });
+        if (authUpdateError) {
+          throw new RequestError(500, authUpdateError.message);
+        }
+      }
+
+      return json(request, 200, { success: true });
+    }
+
+    if (body.action === "delete-customer") {
+      if (typeof body.customerId !== "string" || !uuidPattern.test(body.customerId)) {
+        throw new RequestError(400, "Choose a valid customer.");
+      }
+
+      const { data: customer, error: customerLookupError } = await service
+        .from("customers")
+        .select("id, auth_user_id")
+        .eq("id", body.customerId)
+        .eq("organization_id", callerProfile.organization_id)
+        .maybeSingle();
+
+      if (customerLookupError) {
+        throw new RequestError(500, customerLookupError.message);
+      }
+      if (!customer) {
+        throw new RequestError(404, "That customer is not in your organization.");
+      }
+
+      if (customer.auth_user_id) {
+        const { error: authDeleteError } =
+          await service.auth.admin.deleteUser(customer.auth_user_id);
+        if (authDeleteError) {
+          throw new RequestError(500, authDeleteError.message);
+        }
+      } else {
+        const { error: customerDeleteError } = await service
+          .from("customers")
+          .delete()
+          .eq("id", customer.id)
+          .eq("organization_id", callerProfile.organization_id);
+        if (customerDeleteError) {
+          throw new RequestError(500, customerDeleteError.message);
+        }
+      }
+
+      return json(request, 200, { success: true });
     }
 
     // List team members.

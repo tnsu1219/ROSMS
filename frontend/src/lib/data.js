@@ -5,6 +5,29 @@ function unwrap(result) {
   return result.data;
 }
 
+async function fetchAllRows(createQuery) {
+  const rows = [];
+  const pageSize = 1000;
+  for (let offset = 0; ; offset += pageSize) {
+    const result = await createQuery().range(offset, offset + pageSize - 1);
+    if (result.error) return result;
+    rows.push(...result.data);
+    if (result.data.length < pageSize) break;
+  }
+  return { data: rows, error: null };
+}
+
+async function fetchRelatedRows(ids, createQuery) {
+  const rows = [];
+  const batchSize = 200;
+  for (let offset = 0; offset < ids.length; offset += batchSize) {
+    const result = await createQuery(ids.slice(offset, offset + batchSize));
+    if (result.error) return result;
+    rows.push(...result.data);
+  }
+  return { data: rows, error: null };
+}
+
 function missingRpcMigrationError(functionName, migrationName, prerequisiteMigration) {
   let projectHost = "";
   try {
@@ -74,21 +97,35 @@ function isMissingPaymentMethodError(error) {
   );
 }
 
+function isMissingSaleItemProductNameError(error) {
+  return /column\s+sale_items\.product_name|sale_items\.product_name.*(does not exist|could not find|schema cache)/i.test(
+    `${error?.message || ""} ${error?.details || ""} ${error?.hint || ""}`,
+  );
+}
+
+async function fetchSaleItemRows(createQuery) {
+  const migratedResult = await createQuery("id, sale_id, product_id, product_name, quantity, unit_price, unit_cost, line_total, product:products(name, sku, category, brand, model, color, storage_gb)");
+  if (!migratedResult.error || !isMissingSaleItemProductNameError(migratedResult.error)) return migratedResult;
+  return createQuery("id, sale_id, product_id, quantity, unit_price, unit_cost, line_total, product:products(name, sku, category, brand, model, color, storage_gb)");
+}
+
 async function listCustomerOrders(columns, filters = {}) {
   const applyFilters = (query) => {
     if (filters.customerId) query = query.eq("customer_id", filters.customerId);
-    return query.order("created_at", { ascending: false }).limit(filters.limit || 200);
+    if (filters.branchIds) query = query.in("branch_id", filters.branchIds);
+    return query.order("created_at", { ascending: false }).order("id", { ascending: false });
   };
 
-  const first = await applyFilters(
-    supabase.from("customer_orders").select(columns),
-  );
+  const fetchOrders = (selectedColumns) => filters.all
+    ? fetchAllRows(() => applyFilters(supabase.from("customer_orders").select(selectedColumns)))
+    : applyFilters(supabase.from("customer_orders").select(selectedColumns))
+      .limit(filters.limit || 200);
+
+  const first = await fetchOrders(columns);
   if (!first.error || !isMissingPaymentMethodError(first.error)) return first;
 
-  return applyFilters(
-    supabase.from("customer_orders").select(
-      "id, customer_id, branch_id, status, note, subtotal, tax, total, sales_id, created_at",
-    ),
+  return fetchOrders(
+    "id, customer_id, branch_id, status, note, subtotal, tax, total, sales_id, created_at",
   );
 }
 
@@ -104,7 +141,16 @@ async function teamRequest(body) {
     headers = { Authorization: `Bearer ${session.access_token}` };
   }
 
-  const { data, error } = await supabase.functions.invoke("team-members", { body, headers });
+  const invokePromise = supabase.functions.invoke("team-members", { body, headers });
+  let invokeTimeoutId;
+  const timeoutPromise = new Promise((_, reject) => {
+    invokeTimeoutId = setTimeout(
+      () => reject(new Error("The team-management request took too long. Redeploy team-members or check its network configuration.")),
+      12000,
+    );
+  });
+  const { data, error } = await Promise.race([invokePromise, timeoutPromise])
+    .finally(() => clearTimeout(invokeTimeoutId));
   if (error) {
     if (error.context instanceof Response) {
       let details;
@@ -198,18 +244,38 @@ export async function loadWorkspace(userId, requestedBranchId) {
     throw new Error("No accessible branch is available for this account.");
   }
   const branchIds = allBranches ? branches.map((branch) => branch.id) : [branchId];
-  const recentSalesQuery = profile.role === "admin" && !allBranches
+  const recentSalesQuery = profile.role === "admin"
     ? supabase.from("sales")
       .select("id, receipt_number, customer_name, payment_method, subtotal, total, cost_total, status, created_at, cashier_id, branch_id")
       .in("branch_id", branches.map((branch) => branch.id))
       .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
       .limit(100)
     : null;
   const recentInventoryQuery = profile.role === "admin" && !allBranches
-    ? supabase.from("inventory")
+    ? fetchAllRows(() => supabase.from("inventory")
       .select("branch_id, product_id, quantity")
       .in("branch_id", branches.map((branch) => branch.id))
+      .order("branch_id")
+      .order("product_id"))
     : null;
+  const loadWorkspaceSales = () => {
+    const createQuery = () => supabase.from("sales")
+      .select("id, receipt_number, customer_name, payment_method, subtotal, total, cost_total, status, created_at, cashier_id, branch_id")
+      .in("branch_id", branchIds)
+      .gte("created_at", new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString())
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false });
+    return fetchAllRows(createQuery);
+  };
+  const loadWorkspaceExpenses = () => {
+    const createQuery = () => supabase.from("expenses")
+      .select("id, title, category, amount, incurred_on, created_at, created_by, branch_id")
+      .in("branch_id", branchIds)
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false });
+    return allBranches ? fetchAllRows(createQuery) : createQuery().limit(100);
+  };
 
   const start = new Date();
   start.setDate(1);
@@ -220,15 +286,15 @@ export async function loadWorkspace(userId, requestedBranchId) {
 
   const [organizationResult, productsResult, inventoryResult, salesResult, expensesResult, teamResult, customersResult, ordersResult, recentSalesResult, recentInventoryResult] = await Promise.all([
     supabase.from("organizations").select("name, tax_rate, currency, telebirr_account_name, telebirr_account_number, cbe_birr_account_name, cbe_birr_account_number").eq("id", profile.organization_id).single(),
-    supabase.from("products").select("id, sku, name, category, price, cost, active, brand, model, color, storage_gb, image_path").eq("organization_id", profile.organization_id).eq("active", true).order("name"),
-    supabase.from("inventory").select("branch_id, product_id, quantity, reorder_level").in("branch_id", branchIds),
-    supabase.from("sales").select("id, receipt_number, customer_name, payment_method, subtotal, total, cost_total, status, created_at, cashier_id, branch_id").in("branch_id", branchIds).order("created_at", { ascending: false }).limit(100),
-    supabase.from("expenses").select("id, title, category, amount, incurred_on, created_at, created_by, branch_id").in("branch_id", branchIds).order("created_at", { ascending: false }).limit(100),
+    fetchAllRows(() => supabase.from("products").select("id, sku, name, category, price, cost, active, brand, model, color, storage_gb, image_path").eq("organization_id", profile.organization_id).eq("active", true).order("name").order("id")),
+    fetchAllRows(() => supabase.from("inventory").select("branch_id, product_id, quantity, reorder_level").in("branch_id", branchIds).order("branch_id").order("product_id")),
+    loadWorkspaceSales(),
+    loadWorkspaceExpenses(),
     loadTeamMembers(profile, userId),
-    supabase.from("customers").select("id, name, email, phone").order("name").limit(1000),
+    fetchAllRows(() => supabase.from("customers").select("id, name, email, phone, address, notes, branch_id, auth_user_id").order("name").order("id")),
     listCustomerOrders(
       "id, customer_id, branch_id, status, note, subtotal, tax, total, sales_id, payment_method, payment_status, payment_reference, created_at",
-      { limit: 200 },
+      { branchIds, all: true },
     ),
     recentSalesQuery || Promise.resolve(null),
     recentInventoryQuery || Promise.resolve(null),
@@ -239,24 +305,21 @@ export async function loadWorkspace(userId, requestedBranchId) {
   const customers = unwrap(customersResult);
   const rawOrders = unwrap(ordersResult);
   const rawSales = unwrap(salesResult);
-  const rawRecentSales = recentSalesResult ? unwrap(recentSalesResult) : rawSales;
+  const rawRecentSales = recentSalesResult ? unwrap(recentSalesResult) : rawSales.slice(0, 100);
   const recentInventory = recentInventoryResult ? unwrap(recentInventoryResult) : inventory;
-  const allRawSalesById = new Map([...rawSales, ...rawRecentSales].map((sale) => [sale.id, sale]));
-  const allRawSales = [...allRawSalesById.values()];
+  const allRawSales = rawRecentSales;
   const inventoryByBranchProduct = new Map(
     [...inventory, ...recentInventory].map((row) => [`${row.branch_id}:${row.product_id}`, Number(row.quantity)]),
   );
   const saleBranchById = new Map(allRawSales.map((sale) => [sale.id, sale.branch_id]));
   const [orderItemResult, saleItemResult] = await Promise.all([
-    rawOrders.length
-      ? supabase.from("customer_order_items")
+    fetchRelatedRows(rawOrders.map((order) => order.id), (orderIds) => supabase.from("customer_order_items")
         .select("order_id, product_name, quantity, unit_price, line_total")
-        .in("order_id", rawOrders.map((order) => order.id))
-      : Promise.resolve({ data: [], error: null }),
+        .in("order_id", orderIds)),
     allRawSales.length
-      ? supabase.from("sale_items")
-        .select("id, sale_id, product_id, quantity, unit_price, unit_cost, line_total, product:products(name, sku, category, brand, model, color, storage_gb)")
-        .in("sale_id", allRawSales.map((sale) => sale.id))
+      ? fetchSaleItemRows((columns) => supabase.from("sale_items")
+        .select(columns)
+        .in("sale_id", allRawSales.map((sale) => sale.id)))
       : Promise.resolve({ data: [], error: null }),
   ]);
   const itemsByOrder = new Map();
@@ -274,7 +337,7 @@ export async function loadWorkspace(userId, requestedBranchId) {
     items.push({
       id: item.id,
       productId: item.product_id,
-      name: product.name || "Product",
+      name: product.name || item.product_name || "Product",
       sku: product.sku || "",
       category: product.category || "General",
       brand: product.brand || "",
@@ -431,6 +494,7 @@ export async function loadSalesRegister({ branchIds, branches, date }) {
       .lt("created_at", end.toISOString())
       .order("created_at", { ascending: false })
       .order("id", { ascending: false })
+      .order("id", { ascending: false })
       .range(offset, offset + pageSize - 1));
     rawSales.push(...batch);
     if (batch.length < pageSize) break;
@@ -441,15 +505,15 @@ export async function loadSalesRegister({ branchIds, branches, date }) {
   const saleIdBatchSize = 200;
   for (let offset = 0; offset < rawSales.length; offset += saleIdBatchSize) {
     const saleIds = rawSales.slice(offset, offset + saleIdBatchSize).map((sale) => sale.id);
-    saleItems.push(...unwrap(await supabase.from("sale_items")
-      .select("id, sale_id, product_id, quantity, unit_price, unit_cost, line_total, product:products(name, sku, category, brand, model, color, storage_gb)")
-      .in("sale_id", saleIds)));
+    saleItems.push(...unwrap(await fetchSaleItemRows((columns) => supabase.from("sale_items")
+      .select(columns)
+      .in("sale_id", saleIds))));
   }
 
-  const productIds = [...new Set(saleItems.map((item) => item.product_id))];
+  const productIds = [...new Set(saleItems.map((item) => item.product_id).filter(Boolean))];
   const inventoryRows = [];
   for (let offset = 0; offset < productIds.length; offset += saleIdBatchSize) {
-    inventoryRows.push(...unwrap(await supabase.from("inventory")
+    inventoryRows.push(...unwrap(await     supabase.from("inventory")
       .select("branch_id, product_id, quantity")
       .in("branch_id", branchIds)
       .in("product_id", productIds.slice(offset, offset + saleIdBatchSize))));
@@ -468,7 +532,7 @@ export async function loadSalesRegister({ branchIds, branches, date }) {
     items.push({
       id: item.id,
       productId: item.product_id,
-      name: product.name || "Product",
+      name: product.name || item.product_name || "Product",
       sku: product.sku || "",
       category: product.category || "General",
       brand: product.brand || "",
@@ -643,7 +707,7 @@ export async function loadPublicCustomerStorefront(organizationId) {
   };
 }
 
-export async function createCustomerAccount({ fullName, email, password, phone, organizationId }) {
+export async function createCustomerAccount({ fullName, email, password, phone, organizationId, branchId }) {
   return teamRequest({
     action: "customer-signup",
     fullName,
@@ -651,6 +715,7 @@ export async function createCustomerAccount({ fullName, email, password, phone, 
     password,
     phone,
     organizationId,
+    branchId,
   });
 }
 
@@ -694,8 +759,10 @@ export async function loadCustomerPortal() {
   const rawOrders = unwrap(ordersResult);
   const salesRows = unwrap(salesResult);
   const branchNames = new Map(branches.map((branch) => [branch.id, branch.name]));
+  const activeBranchIds = new Set(branches.map((branch) => branch.id));
   const stockByProduct = new Map();
   inventory.forEach((row) => {
+    if (!activeBranchIds.has(row.branch_id)) return;
     stockByProduct.set(row.product_id, (stockByProduct.get(row.product_id) || 0) + Number(row.quantity));
   });
   const products = productRows.map((product) => ({
@@ -707,7 +774,7 @@ export async function loadCustomerPortal() {
     imageUrl: getProductImageUrl(product.image_path),
     stock: stockByProduct.get(product.id) || 0,
     branchStocks: inventory
-      .filter((row) => row.product_id === product.id)
+      .filter((row) => row.product_id === product.id && activeBranchIds.has(row.branch_id))
       .map((row) => ({ branchId: row.branch_id, quantity: Number(row.quantity) })),
     image: categoryImages[product.category] || "📦",
     color: categoryColors[product.category] || "blue",
@@ -720,7 +787,11 @@ export async function loadCustomerPortal() {
       ? supabase.from("customer_order_items").select("order_id, product_name, quantity, unit_price, line_total").in("order_id", orderIds)
       : Promise.resolve({ data: [], error: null }),
     saleIds.length
-      ? supabase.from("sale_items").select("sale_id, quantity, unit_price, line_total, products(name)").in("sale_id", saleIds)
+      ? fetchSaleItemRows((columns) => supabase.from("sale_items")
+        .select(columns.includes("product_name")
+          ? "id, sale_id, product_id, product_name, quantity, unit_price, unit_cost, line_total, product:products(name, sku, category, brand, model, color, storage_gb)"
+          : "id, sale_id, product_id, quantity, unit_price, unit_cost, line_total, product:products(name, sku, category, brand, model, color, storage_gb)")
+        .in("sale_id", saleIds))
       : Promise.resolve({ data: [], error: null }),
   ]);
   const orderItemsById = new Map();
@@ -736,7 +807,7 @@ export async function loadCustomerPortal() {
     saleItemsById.set(item.sale_id, items);
   });
   return {
-    customer,
+    customer: { ...customer, branchId: customer.branch_id || "" },
     organization,
     branches,
     products,
@@ -757,6 +828,36 @@ export async function loadCustomerPortal() {
       items: saleItemsById.get(sale.id) || [],
     })),
   };
+}
+
+export async function createManagedCustomer({ fullName, email, password, phone, branchId }) {
+  return teamRequest({
+    action: "create-customer",
+    fullName,
+    email,
+    password,
+    phone,
+    branchId,
+  });
+}
+
+export async function updateManagedCustomer({ customerId, fullName, email, phone, address, branchId }) {
+  return teamRequest({
+    action: "update-customer",
+    customerId,
+    fullName,
+    email,
+    phone,
+    address,
+    branchId,
+  });
+}
+
+export async function deleteManagedCustomer({ customerId }) {
+  return teamRequest({
+    action: "delete-customer",
+    customerId,
+  });
 }
 
 export async function updateCustomerProfile({ customerId, name, phone, address }) {
@@ -814,6 +915,16 @@ export async function updateCustomerOrderStatus({ orderId, status, paymentMethod
 }
 
 export async function createProduct({ organizationId, branchId, sku, name, category, price, cost, quantity, reorderLevel, brand, model, color, storageGb, imageFile }) {
+  if (!branchId) throw new Error("Select a branch before adding the product.");
+  if (!name?.trim()) throw new Error("Product name is required.");
+  if (!Number.isFinite(price) || price <= 0) throw new Error("Selling price must be greater than zero.");
+  if (!Number.isFinite(cost) || cost < 0) throw new Error("Cost price cannot be negative.");
+  if (!Number.isInteger(quantity) || quantity < 0) throw new Error("Opening stock must be a whole number of zero or more.");
+  if (!Number.isInteger(reorderLevel) || reorderLevel < 0) throw new Error("Low-stock alert must be a whole number of zero or more.");
+  if (storageGb !== "" && storageGb != null && (!Number.isInteger(Number(storageGb)) || Number(storageGb) <= 0)) {
+    throw new Error("Storage must be a positive whole number.");
+  }
+
   let imagePath = null;
   if (imageFile) {
     imagePath = await uploadProductImage(organizationId, imageFile);
@@ -838,6 +949,9 @@ export async function createProduct({ organizationId, branchId, sku, name, categ
     if (imagePath) {
       await removeUploadedProductImage(imagePath, result.error);
     }
+    if (/Could not find the function|create_product_with_details.*schema cache/i.test(result.error.message || "")) {
+      throw new Error("Apply database migration 202611300001_product_images.sql before adding products.");
+    }
     throw result.error;
   }
   return result.data;
@@ -857,12 +971,15 @@ export async function archiveProduct(productId) {
 }
 
 export async function deleteProductPermanently(productId) {
-  const result = await supabase.rpc("delete_product_permanently", {
+  const result = await supabase.rpc("delete_product_preserving_history", {
     p_product_id: productId,
   });
   if (result.error) {
-    if (/Could not find the function|delete_product_permanently.*schema cache/i.test(result.error.message || "")) {
-      throw new Error("Apply database migration 202611300005_permanent_product_delete.sql before permanently deleting products.");
+    if (/Could not find the function|delete_product_preserving_history.*schema cache/i.test(result.error.message || "")) {
+      throw new Error("Apply database migration 202612030002_product_delete_preserve_history.sql before permanently deleting products.");
+    }
+    if (/Product has stock or historical records and cannot be permanently deleted/i.test(result.error.message || "")) {
+      throw new Error("The deployed database is still using the old permanent-delete function. Apply database migration 202612030002_product_delete_preserve_history.sql and run NOTIFY pgrst, 'reload schema';.");
     }
     throw result.error;
   }
