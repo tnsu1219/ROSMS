@@ -2,17 +2,18 @@ import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, AlertTriangle, ArrowDownRight, ArrowUpRight, BarChart3, Ban, Bell, Boxes,
   Building2, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, CircleDollarSign,
-  ClipboardList, CreditCard, Download, Ellipsis, FileBarChart, Filter, ImagePlus, LayoutDashboard,
-  LogOut, Menu, Minus, Package, Plus, Printer, Search, Settings, ShoppingBag,
-  ShoppingCart, SlidersHorizontal, Tag, Trash2, TrendingUp, Truck, UserPlus,
-  UserRound, Users, Wallet, X, ClipboardCheck,
+  ClipboardList, CreditCard, Download, Ellipsis, FileBarChart, Filter, House, ImagePlus, Info, LayoutDashboard,
+  LogOut, Mail, Menu, Minus, Package, Phone, Plus, Printer, Search, Settings, ShoppingBag,
+  RefreshCw, ShoppingCart, SlidersHorizontal, Tag, Trash2, TrendingUp, Truck, UserPlus,
+  MapPin, UserRound, Users, Wallet, X, ClipboardCheck,
 } from "lucide-react";
 import {
   adjustStock, archiveProduct, assignTeamMemberBranch, confirmUnverifiedAccount, createBranch,
-  createCustomerAccount, createCustomerOrder, createExpense, createManagedCustomer, createProduct, createSale,
+  approveInventoryTransfer, createCustomerAccount, createCustomerOrder, createExpense, createInventoryTransfer,
+  createManagedCustomer, createProduct, createSale, dispatchInventoryTransfer,
   deleteProductPermanently, deleteSalePermanently,
   deleteManagedCustomer, inviteTeamMember, listCustomerSignupOrganizations,
-  loadBranchProductSales, loadCustomerPortal, loadPublicCustomerStorefront, loadSalesRegister, loadWorkspace, removeTeamMember, reviewCustomerOrderPayment,
+  loadAvailableTransferSerials, loadBranchProductSales, loadCustomerPortal, loadPublicCustomerStorefront, loadSalesRegister, loadWorkspace, receiveInventoryTransfer, rejectInventoryTransfer, removeTeamMember, reviewCustomerOrderPayment,
   submitCustomerOrderPaymentReference, updateCustomerOrderStatus, updateProductImage, voidSale,
   updateCustomerProfile, updateManagedCustomer, updateOrganization, updateTeamMember,
 } from "./lib/data";
@@ -82,7 +83,7 @@ function customerPortalLoadErrorMessage(error) {
     return "Apply database migration 202611280002_customer_portal_profile.sql to the Supabase project configured in this app.";
   }
   if (error?.code === "PGRST116" || /Cannot coerce the result to a single JSON object/i.test(message)) {
-    return "The customer portal returned an unexpected record count. Apply database migration 202611280003_customer_portal_store_details.sql, then verify the customer's profile and store in Supabase.";
+    return "The customer portal could not find exactly one matching customer or store record. Verify this customer's organization link and that the organization still exists, then apply database migration 202612070005_customer_portal_profile_store_details.sql.";
   }
   if (/relation "public\.(organizations|branches|products|inventory|sales|customer_orders|customer_order_items)" does not exist|schema cache|Could not find the table/i.test(message)) {
     return "The customer portal database objects are missing. Apply the customer-account migrations to the Supabase project configured in .env.local.";
@@ -253,11 +254,12 @@ function SalesChart({ sales, currency }) {
   </div>;
 }
 
-function Dashboard({ products, sales, recentSales, branches, summary, expenses, profile, onNavigate, onViewAllSales, onVoidSale, onDeleteSale, busy, currency, branchId }) {
+function Dashboard({ products, sales, recentSales, branches, summary, expenses, profile, onNavigate, onViewAllSales, onVoidSale, onDeleteSale, busy, currency, branchId, branchInventoryError }) {
   const { t, locale } = useLanguage();
   const revenue = Number(summary.revenue || 0);
   const grossProfit = Number(summary.gross_profit || 0);
   const expenseTotal = Number(summary.expenses || 0);
+  const stockValue = products.reduce((sum, product) => sum + Math.round(Number(product.cost) * 100) * product.stock, 0) / 100;
   const stockCount = products.reduce((sum, product) => sum + product.stock, 0);
   const phoneCount = products
     .filter((product) => product.category === "Phones")
@@ -279,12 +281,13 @@ function Dashboard({ products, sales, recentSales, branches, summary, expenses, 
       <MetricCard title={t("Phones in stock")} value={phoneCount.toLocaleString(locale)} change={t("Live")} note={t("selected branch")} icon={Package} tone="blue" />
       <MetricCard title={t("Stock units")} value={stockCount.toLocaleString(locale)} change={t("Live")} note={t("selected branch")} icon={Boxes} tone="green" />
       <MetricCard title={t("Branches")} value={branches.length.toLocaleString(locale)} change={t("Live")} note={t("your business")} icon={Building2} tone="violet" />
+      <MetricCard title={t("Stock value")} value={formatMoney(stockValue)} change={t("Live")} note={t("cost value")} icon={CircleDollarSign} tone="green" />
     </section>
     <div className="dashboard-grid">
       <section className="panel revenue-panel"><div className="panel-heading"><div><h2>{t("Revenue overview")}</h2><p>{t("Daily sales from the last 30 days")}</p></div></div><div className="revenue-summary"><strong>{formatMoney(revenue)}</strong><small>{t("month to date")}</small></div><SalesChart sales={sales} currency={currency} /></section>
       <section className="panel low-stock-panel"><div className="panel-heading"><div><h2>{t("Stock alerts")}</h2><p>{t("Items to replenish at this branch")}</p></div><span className="alert-count">{t("{count} items", { count: lowStock.length })}</span></div>{lowStock.slice(0, 4).map((product) => <div className="stock-alert-row" key={product.id}><ProductArtwork product={product} variant="thumbnail" /><span className="stock-product"><strong>{product.name}</strong><small>{product.sku}</small></span><span className="stock-level"><strong>{product.stock.toLocaleString(locale)}</strong><small>{t("left")}</small></span></div>)}{lowStock.length === 0 && <p className="empty-note">{t("Everything is stocked up.")}</p>}{profile.role !== "cashier" && <button className="text-button stock-link" onClick={() => onNavigate("Inventory")}>{t("Manage inventory")} <ChevronRight size={15} /></button>}</section>
     </div>
-    <BranchInventory products={products} onNavigate={onNavigate} canOpenInventory={profile.role !== "cashier"} branchId={branchId} />
+    <BranchInventory products={products} branches={branches} onNavigate={onNavigate} canOpenInventory={profile.role !== "cashier"} branchId={branchId} branchInventoryError={branchInventoryError} />
     <div className="dashboard-grid lower-grid">
       <section className="panel table-panel recent-sales-panel">
         <div className="panel-heading">
@@ -298,7 +301,7 @@ function Dashboard({ products, sales, recentSales, branches, summary, expenses, 
   </div>;
 }
 
-function BranchInventory({ products, onNavigate, canOpenInventory, branchId }) {
+function BranchInventory({ products, branches, onNavigate, canOpenInventory, branchId, branchInventoryError }) {
   const { t, locale } = useLanguage();
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
@@ -326,22 +329,29 @@ function BranchInventory({ products, onNavigate, canOpenInventory, branchId }) {
       </select>
       <span className="dashboard-inventory-count">{t("Showing {count} of {total} products", { count: filtered.length.toLocaleString(locale), total: products.length.toLocaleString(locale) })}</span>
     </div>
+    {branchInventoryError && <p className="form-error" role="alert">{t(branchInventoryError)}</p>}
     {filtered.length > 0 ? <div className="dashboard-inventory-grid">
       {filtered.map((product) => {
         const outOfStock = product.stock === 0;
+        const hasStockElsewhere = outOfStock && Number(product.totalStock) > 0;
         const lowStock = product.isLowStock ?? product.stock <= product.reorderLevel;
         const details = [product.brand, product.model, product.storageGb ? `${product.storageGb} GB` : null, product.deviceColor].filter(Boolean).join(" · ");
+        const branchBalances = product.branchStocks || [];
         return <article className="dashboard-inventory-card" key={product.id}>
           <div className="dashboard-inventory-art">
             <ProductArtwork product={product} variant="inventory" />
-            <span className={`dashboard-stock-badge${outOfStock ? " out" : lowStock ? " low" : ""}`}>{outOfStock ? t("Out of stock") : lowStock ? t("Low stock") : t("In stock")}</span>
+            <span className={`dashboard-stock-badge${outOfStock ? " out" : lowStock ? " low" : ""}`}>{hasStockElsewhere ? t("No stock at this branch") : outOfStock ? t("Out of stock") : lowStock ? t("Low stock") : t("In stock")}</span>
           </div>
           <div className="dashboard-inventory-copy">
             <strong title={product.name}>{product.name}</strong>
             <small>{details || product.sku}</small>
             <div className="dashboard-inventory-footer">
-              <span>{t("Stock")}</span><b>{product.stock.toLocaleString(locale)}</b>
+              <span>{t(branchId === "all" ? "Stock across branches" : "Stock at this branch")}</span><b>{product.stock.toLocaleString(locale)}</b>
             </div>
+            {branchId !== "all" && product.totalStock !== null && product.totalStock !== undefined && <small className="dashboard-inventory-total">{t("Total across branches")}: <strong>{product.totalStock.toLocaleString(locale)}</strong></small>}
+            {branchBalances.length > 1 && <div className="dashboard-inventory-branches" aria-label={t("Stock by branch")}>
+              {branchBalances.map((branch) => <span key={branch.branchId}><span>{branch.branchName || branches.find((item) => item.id === branch.branchId)?.name || t("Branch")}</span><strong>{Number(branch.quantity).toLocaleString(locale)}</strong></span>)}
+            </div>}
           </div>
         </article>;
       })}
@@ -440,15 +450,33 @@ function TeamMembersTable({ members, branches, onAssignBranch, onEdit, disabled 
 }
 
 const samsungBrandAliases = new Set(["samsung", "sumsung", "samaung", "samusung", "samsumg"]);
+const inferredCustomerBrands = [
+  { name: "Samsung", pattern: /\b(samsung|sumsung|samaung|samusung|samsumg|galaxy)\b/i },
+  { name: "Apple", pattern: /\b(apple|iphone|ipad|airpods)\b/i },
+  { name: "Xiaomi", pattern: /\b(xiaomi|redmi|poco)\b/i },
+  { name: "Tecno", pattern: /\btecno\b/i },
+  { name: "Infinix", pattern: /\binfinix\b/i },
+  { name: "Nokia", pattern: /\bnokia\b/i },
+  { name: "Huawei", pattern: /\bhuawei\b/i },
+  { name: "Honor", pattern: /\bhonor\b/i },
+  { name: "Oppo", pattern: /\boppo\b/i },
+  { name: "Vivo", pattern: /\bvivo\b/i },
+  { name: "OnePlus", pattern: /\boneplus\b/i },
+  { name: "Motorola", pattern: /\b(motorola|moto)\b/i },
+  { name: "Google", pattern: /\b(google|pixel)\b/i },
+  { name: "Realme", pattern: /\brealme\b/i },
+  { name: "Itel", pattern: /\bitel\b/i },
+  { name: "JBL", pattern: /\bjbl\b/i },
+  { name: "Anker", pattern: /\banker\b/i },
+];
 
 function getCustomerBrand(product) {
   const brand = String(product.brand || "").trim();
-  const brandTokens = [brand, product.name, product.model]
-    .filter(Boolean)
-    .join(" ")
-    .toLowerCase()
-    .split(/[^a-z0-9]+/);
-  return brandTokens.some((token) => samsungBrandAliases.has(token)) ? "Samsung" : brand;
+  const searchText = [brand, product.name, product.model].filter(Boolean).join(" ");
+  const brandTokens = searchText.toLowerCase().split(/[^a-z0-9]+/);
+  if (brandTokens.some((token) => samsungBrandAliases.has(token))) return "Samsung";
+  if (brand) return brand;
+  return inferredCustomerBrands.find(({ pattern }) => pattern.test(searchText))?.name || "";
 }
 
 function getCatalogStorageOptions(products) {
@@ -498,9 +526,11 @@ function CustomerPortal({
   onSaveProfile,
 }) {
   const { t, locale } = useLanguage();
-  const [tab, setTab] = useState("Shop");
+  const [tab, setTab] = useState("Home");
   const [orderHistoryTab, setOrderHistoryTab] = useState("Orders");
   const [isOrderSheetOpen, setIsOrderSheetOpen] = useState(false);
+  const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false);
+  const [detailsProduct, setDetailsProduct] = useState(null);
   const orderSheetCloseRef = useRef(null);
   const [branchId, setBranchId] = useState(portal.customer.branchId || portal.branches[0]?.id || "");
   const [cart, setCart] = useState([]);
@@ -519,9 +549,11 @@ function CustomerPortal({
     address: portal.customer.address || "",
   });
   const moneyText = (value) => money(value, portal.organization.currency, locale);
+  const storefrontPhoneLink = (portal.organization.storefront_phone || "").replace(/[^\d+]/g, "");
   const selectTab = (nextTab) => {
     setTab(nextTab);
     setIsOrderSheetOpen(false);
+    setIsMoreMenuOpen(false);
   };
   const branchName = (id) => portal.branches.find((branch) => branch.id === id)?.name || t("Branch");
   const stockFor = (product) => product.branchStocks.find((branch) => branch.branchId === branchId)?.quantity || 0;
@@ -546,6 +578,22 @@ function CustomerPortal({
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isOrderSheetOpen]);
+  useEffect(() => {
+    if (!isMoreMenuOpen) return undefined;
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") setIsMoreMenuOpen(false);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isMoreMenuOpen]);
+  useEffect(() => {
+    if (!detailsProduct) return undefined;
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") setDetailsProduct(null);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [detailsProduct]);
   const normalizedSearch = catalogSearch.trim().toLocaleLowerCase();
   const brandProducts = portal.products.filter((product) =>
     (categoryFilter === "All items" || product.category === categoryFilter)
@@ -597,11 +645,11 @@ function CustomerPortal({
   };
   const orderProductFromInventory = (product, targetBranchId) => {
     const available = Number(product.branchStocks.find((branch) => branch.branchId === targetBranchId)?.quantity || 0);
-    if (available < 1 || !selectPickupBranch(targetBranchId)) return;
+    if (available < 1 || !selectPickupBranch(targetBranchId)) return false;
     const branchCart = branchId === targetBranchId ? cart : [];
     const currentItem = branchCart.find((item) => item.id === product.id);
     const currentQuantity = currentItem?.quantity || 0;
-    if (currentQuantity >= available || currentQuantity >= 99) return;
+    if (currentQuantity >= available || currentQuantity >= 99) return false;
     const nextQuantity = currentQuantity + 1;
     setCart(currentItem
       ? branchCart.map((item) => item.id === product.id ? { ...item, quantity: nextQuantity } : item)
@@ -610,6 +658,10 @@ function CustomerPortal({
     setIsOrderSheetOpen(false);
     setTab("Shop");
     window.scrollTo({ top: 0, behavior: "smooth" });
+    return true;
+  };
+  const orderFromProductDetails = (product, targetBranchId) => {
+    if (orderProductFromInventory(product, targetBranchId)) setDetailsProduct(null);
   };
   const placeOrder = async (event) => {
     event.preventDefault();
@@ -639,10 +691,18 @@ function CustomerPortal({
     ? portal.organization.telebirr_account_number
     : paymentMethod === "cbe" ? portal.organization.cbe_birr_account_number : null;
   const tabs = [
-    { id: "My account", icon: UserRound },
-    { id: "Inventory", icon: Boxes },
+    { id: "Home", icon: House },
     { id: "Shop", icon: ShoppingBag },
+    { id: "Inventory", icon: Boxes },
+    { id: "About us", icon: Info },
+    { id: "Contact", icon: MapPin },
     { id: "Orders", icon: ClipboardList },
+    { id: "My account", icon: UserRound },
+  ];
+  const desktopTabs = tabs.filter(({ id }) => id !== "My account");
+  const mobileTabs = [
+    ...tabs.filter(({ id }) => ["Home", "Shop", "Inventory", "Orders"].includes(id)),
+    { id: "More", icon: Ellipsis },
   ];
   const inventoryProducts = portal.products
     .filter((product) => [
@@ -657,6 +717,38 @@ function CustomerPortal({
     .sort((left, right) => left.name.localeCompare(right.name));
   const storeStockCount = portal.products.reduce((total, product) => total
     + product.branchStocks.reduce((branchTotal, branch) => branchTotal + Number(branch.quantity || 0), 0), 0);
+  const featuredProducts = [...portal.products]
+    .sort((left, right) => Number(right.stock > 0) - Number(left.stock > 0) || left.name.localeCompare(right.name))
+    .slice(0, 4);
+  const activeCustomerOrderCount = portal.orders.filter((order) => ["pending", "confirmed", "ready"].includes(order.status)).length;
+  const latestCustomerOrder = [...portal.orders]
+    .sort((left, right) => String(right.created_at || "").localeCompare(String(left.created_at || "")))[0];
+  const customerFirstName = String(portal.customer.name || t("Customer")).trim().split(/\s+/)[0] || t("Customer");
+  const storeBrands = [...portal.products.reduce((summary, product) => {
+    const brand = getCustomerBrand(product);
+    if (!brand) return summary;
+    const item = summary.get(brand) || { name: brand, count: 0, stock: 0 };
+    item.count += 1;
+    item.stock += product.branchStocks.reduce((total, branch) => total + Number(branch.quantity || 0), 0);
+    summary.set(brand, item);
+    return summary;
+  }, new Map()).values()].sort((left, right) => left.name.localeCompare(right.name));
+  const shopByBrand = (brand) => {
+    setCategoryFilter("All items");
+    setBrandFilter(brand);
+    setStorageFilter("All storage");
+    setCatalogSearch("");
+    selectTab("Shop");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+  const shopByCategory = (category) => {
+    setCategoryFilter(category);
+    setBrandFilter("All brands");
+    setStorageFilter("All storage");
+    setCatalogSearch("");
+    selectTab("Shop");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
   const pageHeading = {
     Inventory: ["STORE INVENTORY", "Availability by branch", "Check current product availability at each pickup location."],
     Orders: ["ORDER HISTORY", "Orders & purchases", "Track your requests, payment status, and completed purchases."],
@@ -664,27 +756,110 @@ function CustomerPortal({
   }[tab];
 
   return <div className="customer-portal">
-    <aside className="customer-portal-sidebar">
-      <div className="customer-portal-sidebar-brand"><Logo /><div className="customer-portal-store"><strong>{portal.organization.name}</strong><span>{t("Customer account")}</span></div></div>
-      <nav className="customer-portal-nav" aria-label={t("Customer account sections")}>
-        {tabs.map(({ id, icon: Icon }) => <button key={id} type="button" className={tab === id ? "selected" : ""} aria-current={tab === id ? "page" : undefined} onClick={() => selectTab(id)}>
-          <Icon size={18} /><span>{t(id)}</span>{id === "Shop" && cartItemCount > 0 && <span className="customer-tab-count">{cartItemCount}</span>}
-        </button>)}
-      </nav>
-      <div className="customer-portal-sidebar-footer">
-        <div className="customer-sidebar-profile"><span className="customer-sidebar-avatar">{(portal.customer.name || "C").trim().charAt(0).toUpperCase()}</span><span><strong>{portal.customer.name}</strong><small>{portal.customer.email}</small></span></div>
-        <button className="sidebar-logout customer-sidebar-logout" onClick={onSignOut}><LogOut size={17} />{t("Log out")}</button>
-      </div>
-    </aside>
     <div className="customer-portal-main">
     <header className="customer-portal-header">
-      <div className="customer-mobile-brand"><Logo small /><div className="customer-portal-store"><strong>{portal.organization.name}</strong><span>{t("Customer account")}</span></div></div>
-      <div className="customer-portal-header-title"><span>{t("CUSTOMER PORTAL")}</span><strong>{t(tab)}</strong></div>
-      <div className="customer-portal-header-actions"><span className="customer-portal-name">{portal.customer.name}</span><LanguagePicker className="topbar-language" /><button className="sidebar-logout customer-mobile-logout" onClick={onSignOut}><LogOut size={16} /><span>{t("Log out")}</span></button></div>
+      <div className="customer-storefront-brand"><Logo small /><div><strong>{portal.organization.name}</strong><span>{t("Phones & accessories")}</span></div></div>
+      <div className="customer-mobile-brand"><Logo small /><div className="customer-portal-store"><strong>{portal.organization.name}</strong><span>{t("Online store")}</span></div></div>
+      <nav className="customer-store-nav" aria-label={t("Store navigation")}>
+        {desktopTabs.map(({ id, icon: Icon }) => <button key={id} type="button" className={tab === id ? "selected" : ""} aria-current={tab === id ? "page" : undefined} onClick={() => selectTab(id)}>
+          <Icon size={16} /><span>{t(id)}</span>{id === "Shop" && cartItemCount > 0 && <i>{cartItemCount.toLocaleString(locale)}</i>}
+        </button>)}
+      </nav>
+      <div className="customer-portal-header-actions">
+        <button type="button" className="customer-header-cart" onClick={() => selectTab("Shop")} aria-label={t("Open shopping cart")}>
+          <ShoppingCart size={18} /><span>{t("Cart")}</span>{cartItemCount > 0 && <i>{cartItemCount.toLocaleString(locale)}</i>}
+        </button>
+        <button type="button" className={`customer-header-account${tab === "My account" ? " selected" : ""}`} onClick={() => selectTab("My account")} aria-label={t("Open my account")}><UserRound size={17} /><span>{portal.customer.name}</span></button>
+        <LanguagePicker className="topbar-language" />
+        <button type="button" className="customer-header-logout" onClick={onSignOut} aria-label={t("Log out")}><LogOut size={17} /><span>{t("Log out")}</span></button>
+      </div>
     </header>
     <main className="customer-portal-content">
       {pageHeading && <PageHeading eyebrow={t(pageHeading[0])} title={t(pageHeading[1])} description={t(pageHeading[2])} />}
       {error && <div className="app-error" role="alert">{t(error)}</div>}
+
+      {tab === "Home" && <section className="customer-home-page">
+        <div className="customer-home-hero">
+          <div className="customer-home-hero-copy">
+            <span className="customer-home-eyebrow"><ShoppingBag size={14} />{t("WELCOME BACK, {name}", { name: customerFirstName })}</span>
+            <h1>{t("Find your next phone or accessory.")}</h1>
+            <p>{t("Browse the store catalog, compare live stock at each pickup branch, and place your order online.")}</p>
+            <div className="customer-home-actions">
+              <Button icon={ShoppingBag} onClick={() => selectTab("Shop")}>{t("Shop products")}</Button>
+              <Button variant="outline" icon={ClipboardList} onClick={() => selectTab("Orders")}>{t("Track my orders")}</Button>
+            </div>
+          </div>
+          <div className="customer-home-hero-art" aria-hidden="true"><ShoppingBag size={78} strokeWidth={1.35} /><span><Check size={18} /></span></div>
+        </div>
+        <div className="customer-home-metrics">
+          <article><span><Package size={17} /></span><div><strong>{portal.products.length.toLocaleString(locale)}</strong><small>{t("Products in catalog")}</small></div></article>
+          <article><span><Boxes size={17} /></span><div><strong>{portal.branches.length.toLocaleString(locale)}</strong><small>{t("Pickup branches")}</small></div></article>
+          <article><span><Check size={17} /></span><div><strong>{storeStockCount.toLocaleString(locale)}</strong><small>{t("Units available across branches")}</small></div></article>
+        </div>
+        <section className="customer-home-orders">
+          <div className="customer-home-section-heading"><div><span className="eyebrow">{t("ACCOUNT OVERVIEW")}</span><h2>{t("Your orders")}</h2></div><button type="button" className="customer-home-text-link" onClick={() => selectTab("Orders")}>{t("View order history")} <ChevronRight size={16} /></button></div>
+          <div className="customer-home-orders-card">
+            <div className="customer-home-orders-count"><span><ClipboardList size={19} /></span><div><small>{t("Orders in progress")}</small><strong>{activeCustomerOrderCount.toLocaleString(locale)}</strong><p>{t("Follow updates from your pickup branch.")}</p></div></div>
+            {latestCustomerOrder
+              ? <button type="button" className="customer-home-latest-order" onClick={() => selectTab("Orders")}>
+                <span className="customer-home-latest-copy"><small>{t("LATEST ORDER")} · {formatLocalDate(latestCustomerOrder.created_at, locale, true)}</small><strong>{t("Order request")} · {latestCustomerOrder.id.slice(0, 8).toUpperCase()}</strong><span>{branchName(latestCustomerOrder.branch_id)} · {moneyText(latestCustomerOrder.total)}</span></span>
+                <span className={`status-pill ${latestCustomerOrder.status === "completed" ? "completed" : latestCustomerOrder.status === "cancelled" ? "voided" : "pending"}`}><i />{t(latestCustomerOrder.status)}</span><ArrowUpRight size={16} />
+              </button>
+              : <div className="customer-home-no-orders"><div><strong>{t("No orders yet")}</strong><span>{t("Your latest order updates will appear here.")}</span></div><Button variant="outline" icon={ShoppingBag} onClick={() => selectTab("Shop")}>{t("Start shopping")}</Button></div>}
+          </div>
+        </section>
+        {storeBrands.length > 0 && <section className="customer-home-brand-section">
+          <div className="customer-home-section-heading"><div><span className="eyebrow">{t("SHOP BY BRAND")}</span><h2>{t("Choose your favorite brand")}</h2></div><button type="button" className="customer-home-text-link" onClick={() => shopByBrand("All brands")}>{t("View all products")} <ChevronRight size={16} /></button></div>
+          <div className="customer-home-brand-grid">{storeBrands.map((brand, index) => <button key={brand.name} type="button" className={`customer-home-brand-card tone-${index % 4}`} aria-label={t("Shop {brand}", { brand: brand.name })} onClick={() => shopByBrand(brand.name)}>
+            <span className="customer-home-brand-mark">{brand.name.slice(0, 2).toUpperCase()}</span>
+            <span className="customer-home-brand-copy"><strong>{t(brand.name)}</strong><small>{t("{count} products", { count: brand.count.toLocaleString(locale) })}</small></span>
+            <span className="customer-home-brand-stock">{t("{count} in stock", { count: brand.stock.toLocaleString(locale) })}</span>
+            <ChevronRight className="customer-home-brand-arrow" size={16} />
+          </button>)}</div>
+        </section>}
+        <div className="customer-home-section-heading"><div><span className="eyebrow">{t("SHOP BY CATEGORY")}</span><h2>{t("Explore the collection")}</h2></div><button type="button" className="customer-home-text-link" onClick={() => selectTab("Shop")}>{t("View all products")} <ChevronRight size={16} /></button></div>
+        {categories.length > 0
+          ? <div className="customer-home-categories">{categories.slice(0, 6).map((category, index) => <button key={category} type="button" className={`customer-home-category tone-${index % 4}`} onClick={() => shopByCategory(category)}>
+            <span><Package size={19} /></span><strong>{t(category)}</strong><small>{t("{count} products", { count: portal.products.filter((product) => product.category === category).length.toLocaleString(locale) })}</small>
+          </button>)}</div>
+          : <div className="customer-catalog-empty"><span><Package size={25} /></span><strong>{t(portal.branches.length ? "This store hasn't added products to its online catalog yet." : "This store has no active pickup branches yet.")}</strong><p>{t(portal.branches.length ? "Please check back soon or contact the store for help." : "The store has no active pickup branches. Please contact the store to ask when ordering will be available.")}</p><button type="button" onClick={onRefresh} disabled={busy}><RefreshCw size={14} />{t("Refresh products")}</button></div>}
+        {featuredProducts.length > 0 && <section className="customer-home-products">
+          <div className="customer-home-section-heading"><div><span className="eyebrow">{t("FROM OUR CATALOG")}</span><h2>{t("Phones & accessories")}</h2></div><button type="button" className="customer-home-text-link" onClick={() => selectTab("Shop")}>{t("Shop all")} <ChevronRight size={16} /></button></div>
+          <div className="customer-home-product-grid">{featuredProducts.map((product) => <article className="customer-home-product" key={product.id}>
+            <div className={`customer-home-product-image ${product.color}`}><ProductArtwork product={product} variant="catalog" /><span className={`customer-home-stock-badge${product.stock < 1 ? " sold-out" : ""}`}>{product.stock > 0 ? t("In stock") : t("Sold out")}</span></div>
+            <div className="customer-home-product-copy"><small>{t(product.category)}</small><h3>{product.name}</h3><strong>{moneyText(product.price)}</strong><button type="button" onClick={() => setDetailsProduct(product)}>{t("View product details")} <ChevronRight size={14} /></button></div>
+          </article>)}</div>
+        </section>}
+        <div className="customer-home-service-row">
+          <article><Boxes size={19} /><div><strong>{t("Branch-by-branch availability")}</strong><span>{t("Check current stock before choosing a pickup location.")}</span></div></article>
+          <article><ClipboardList size={19} /><div><strong>{t("Order tracking")}</strong><span>{t("Review order status and payment updates from your account.")}</span></div></article>
+          <article><MapPin size={19} /><div><strong>{t("Convenient pickup")}</strong><span>{t("Choose from the store's active branches at checkout.")}</span></div></article>
+        </div>
+      </section>}
+
+      {tab === "About us" && <section className="customer-info-page">
+        <div className="customer-info-hero"><span className="eyebrow">{t("ABOUT THE STORE")}</span><h1>{t("About {store}", { store: portal.organization.name })}</h1><p>{t("Shop the phones and accessories listed by {store}. Browse product details, check stock across active branches, and send an order request for pickup.", { store: portal.organization.name })}</p></div>
+        <div className="customer-home-metrics">
+          <article><span><Package size={17} /></span><div><strong>{portal.products.length.toLocaleString(locale)}</strong><small>{t("Products in catalog")}</small></div></article>
+          <article><span><Boxes size={17} /></span><div><strong>{portal.branches.length.toLocaleString(locale)}</strong><small>{t("Pickup branches")}</small></div></article>
+          <article><span><Check size={17} /></span><div><strong>{storeStockCount.toLocaleString(locale)}</strong><small>{t("Units available across branches")}</small></div></article>
+        </div>
+        <section className="customer-info-card"><span><ShoppingBag size={20} /></span><div><h2>{t("A clear way to shop")}</h2><p>{t("Every product and stock balance shown here comes from the store catalog. Availability can vary by branch, so choose a pickup location and review your order before sending the request.")}</p><Button icon={ShoppingBag} onClick={() => selectTab("Shop")}>{t("Browse the catalog")}</Button></div></section>
+      </section>}
+
+      {tab === "Contact" && <section className="customer-info-page">
+        <div className="customer-info-hero"><span className="eyebrow">{t("STORE LOCATIONS & SUPPORT")}</span><h1>{t("Contact {store}", { store: portal.organization.name })}</h1><p>{t("Find an active pickup branch or review your order updates from your customer account.")}</p></div>
+        <section className="customer-contact-methods" aria-label={t("Public contact details")}>
+          {portal.organization.storefront_email && <a className="customer-contact-method" href={`mailto:${portal.organization.storefront_email}`}><span><Mail size={18} /></span><div><small>{t("EMAIL THE STORE")}</small><strong>{portal.organization.storefront_email}</strong></div><ChevronRight size={17} /></a>}
+          {portal.organization.storefront_phone && <a className="customer-contact-method" href={`tel:${storefrontPhoneLink}`}><span><Phone size={18} /></span><div><small>{t("CALL THE STORE")}</small><strong>{portal.organization.storefront_phone}</strong></div><ChevronRight size={17} /></a>}
+          {!portal.organization.storefront_email && !portal.organization.storefront_phone && <p>{t("The store has not published an email or phone contact yet.")}</p>}
+        </section>
+        <section className="customer-contact-section"><div className="customer-home-section-heading"><div><span className="eyebrow">{t("PICKUP LOCATIONS")}</span><h2>{t("Our branches")}</h2></div><span className="customer-contact-count">{portal.branches.length.toLocaleString(locale)} {t("locations")}</span></div>
+          {portal.branches.length > 0 ? <div className="customer-contact-grid">{portal.branches.map((branch) => <article className="customer-contact-card" key={branch.id}><span className="customer-contact-icon"><MapPin size={19} /></span><div><h3>{branch.name}</h3><p>{branch.address || t("Address not provided")}</p>{branch.address && <a href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(branch.address)}`} target="_blank" rel="noreferrer">{t("Get directions")} <ChevronRight size={14} /></a>}</div></article>)}</div>
+            : <div className="customer-catalog-empty"><span><MapPin size={23} /></span><strong>{t("This store has no active pickup branches yet.")}</strong><p>{t("The store has no active pickup branches. Please contact the store to ask when ordering will be available.")}</p></div>}
+        </section>
+        <section className="customer-contact-help"><span><ClipboardList size={20} /></span><div><h2>{t("Need help with an order?")}</h2><p>{t("Open your order history to see the latest branch updates and payment status.")}</p></div><Button variant="outline" icon={ClipboardList} onClick={() => selectTab("Orders")}>{t("View my orders")}</Button></section>
+      </section>}
 
       {tab === "Inventory" && <section className="customer-inventory-page">
         <div className="customer-inventory-summary">
@@ -718,15 +893,27 @@ function CustomerPortal({
                 })}</div>
               </article>)}
             </div>
-          </> : <div className="customer-catalog-empty"><span><Package size={25} /></span><strong>{t(inventorySearch ? "No products found" : "The store has no active products available right now.")}</strong><p>{t(inventorySearch ? "Try another search to see more products." : "Please check back soon or contact the store for help.")}</p></div>}
+          </> : <div className="customer-catalog-empty"><span><Package size={25} /></span><strong>{t(inventorySearch ? "No products found" : portal.branches.length ? "This store hasn't added products to its online catalog yet." : "This store has no active pickup branches yet.")}</strong><p>{t(inventorySearch ? "Try another search to see more products." : portal.branches.length ? "Please check back soon or contact the store for help." : "The store has no active pickup branches. Please contact the store to ask when ordering will be available.")}</p>{!inventorySearch && <button type="button" onClick={onRefresh} disabled={busy}><RefreshCw size={14} />{t("Refresh products")}</button>}</div>}
         </section>
       </section>}
 
       {tab === "Shop" && <div className="customer-shop-layout">
         <section className="panel customer-catalog">
+          <section className="customer-shop-hero">
+            <div className="customer-shop-hero-copy">
+              <span className="customer-shop-eyebrow"><ShoppingBag size={14} />{t("THE STORE, JUST FOR YOU")}</span>
+              <h2>{t("Find something you'll love")}</h2>
+              <p>{t("Explore the live catalog, check branch availability, and send your order when you're ready.")}</p>
+              <span className="customer-shop-product-count"><Package size={15} />{t("{count} products to explore", { count: portal.products.length.toLocaleString(locale) })}</span>
+              <button type="button" className="customer-shop-refresh" onClick={onRefresh} disabled={busy}>
+                <RefreshCw size={14} />{t("Refresh products")}
+              </button>
+            </div>
+            <div className="customer-shop-hero-art" aria-hidden="true"><ShoppingBag size={68} strokeWidth={1.4} /><span><Check size={18} /></span></div>
+          </section>
           <div className="customer-catalog-toolbar">
-            <div className="customer-catalog-heading"><div><h2>{t("Featured mobile phones")}</h2><p>{t("Choose a pickup branch to see availability.")}</p></div></div>
-            <label className="customer-branch-picker"><span>{t("Pickup branch")}</span><select aria-label={t("Select branch")} value={branchId} onChange={(event) => selectPickupBranch(event.target.value)}><option value="" disabled>{t("Select branch")}</option>{portal.branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}</select></label>
+            <div className="customer-catalog-heading"><div><h2>{t("Shop phones and accessories")}</h2><p>{t("Choose a pickup branch to see availability.")}</p></div></div>
+            <label className="customer-branch-picker"><span>{t("Pickup branch")}</span><select aria-label={t("Select branch")} value={branchId} disabled={!portal.branches.length} onChange={(event) => selectPickupBranch(event.target.value)}><option value="" disabled>{portal.branches.length ? t("Select branch") : t("No pickup branches available")}</option>{portal.branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}</select></label>
           </div>
           <div className="customer-catalog-tools">
             <label className="customer-catalog-search"><Search size={17} /><input type="search" aria-label={t("Search the store")} placeholder={t("Search products, brand or model")} value={catalogSearch} onChange={(event) => setCatalogSearch(event.target.value)} />{catalogSearch && <button type="button" aria-label={t("Clear search")} onClick={() => setCatalogSearch("")}><X size={15} /></button>}</label>
@@ -740,8 +927,8 @@ function CustomerPortal({
           </div>}
           <div className="customer-catalog-filter-row">
             <div className="customer-catalog-selection">
-              <strong>{brandFilter === "All brands" ? t("Browse all phones") : t("{brand} phones", { brand: brandFilter })}</strong>
-              <span>{t("Compare model, storage, and color before choosing.")}</span>
+              <strong>{brandFilter === "All brands" ? t("Browse all products") : t("{brand} products", { brand: brandFilter })}</strong>
+              <span>{t("Compare product details and branch stock before choosing.")}</span>
             </div>
             {storageOptions.length > 0 && <label className="customer-storage-picker"><span>{t("Storage capacity")}</span><select aria-label={t("Filter by storage")} value={storageFilter} onChange={(event) => setStorageFilter(event.target.value)}><option value="All storage">{t("All storage")}</option>{storageOptions.map((storage) => <option key={storage} value={storage}>{storage} GB</option>)}</select></label>}
           </div>
@@ -752,7 +939,7 @@ function CustomerPortal({
               const item = cart.find((entry) => entry.id === product.id);
               return <article className="product-card" key={product.id}>
                 <div className={`product-card-image ${product.color}`}><ProductArtwork product={product} variant="catalog" /><span className={`customer-stock-badge${stock < 1 ? " sold-out" : ""}`}>{stock > 0 ? t("In stock") : t("Sold out")}</span></div>
-                <div className="product-card-body"><span className="product-category">{t(product.category)}</span><h3>{product.name}</h3><ProductSpecifications product={product} /><div className="product-card-footer"><strong>{moneyText(product.price)}</strong><span className={stock > 0 && stock <= 3 ? "customer-low-stock" : ""}>{stock > 0 ? t("{count} available", { count: stock.toLocaleString(locale) }) : t("Currently unavailable")}</span></div>
+                <div className="product-card-body"><span className="product-category">{t(product.category)}</span><h3>{product.name}</h3><ProductSpecifications product={product} /><button type="button" className="customer-details-button" onClick={() => setDetailsProduct(product)}>{t("View product details")}</button><div className="product-card-footer"><strong>{moneyText(product.price)}</strong><span className={stock > 0 && stock <= 3 ? "customer-low-stock" : ""}>{stock > 0 ? t("{count} available", { count: stock.toLocaleString(locale) }) : t("Currently unavailable")}</span></div>
                   {item
                     ? <div className="customer-quantity-controls"><button type="button" aria-label={t("Decrease quantity")} onClick={() => updateQuantity(product, -1)}><Minus size={15} /></button><strong>{item.quantity.toLocaleString(locale)}</strong><button type="button" aria-label={t("Increase quantity")} onClick={() => updateQuantity(product, 1)} disabled={!branchId || stock < 1 || item.quantity >= stock || item.quantity >= 99}><Plus size={15} /></button></div>
                     : <button type="button" className="customer-add-button" onClick={() => updateQuantity(product, 1)} disabled={!branchId || stock < 1}><Plus size={16} />{t("Add to order")}</button>}
@@ -760,7 +947,7 @@ function CustomerPortal({
               </article>;
             })}
           </div>
-          {!portal.products.length && <div className="customer-catalog-empty"><span><Package size={25} /></span><strong>{t("The store has no active products available right now.")}</strong><p>{t("Please check back soon or contact the store for help.")}</p></div>}
+          {!portal.products.length && <div className="customer-catalog-empty"><span><Package size={25} /></span><strong>{t(portal.branches.length ? "This store hasn't added products to its online catalog yet." : "This store has no active pickup branches yet.")}</strong><p>{t(portal.branches.length ? "Please check back soon or contact the store for help." : "The store has no active pickup branches. Please contact the store to ask when ordering will be available.")}</p><button type="button" onClick={onRefresh} disabled={busy}><RefreshCw size={14} />{t("Refresh products")}</button></div>}
           {portal.products.length > 0 && visibleProducts.length === 0 && <div className="customer-catalog-empty"><span><Search size={25} /></span><strong>{t("No products found")}</strong><p>{t("Try another search or clear your filters to see the full catalog.")}</p><button type="button" onClick={() => { setCatalogSearch(""); setCategoryFilter("All items"); setBrandFilter("All brands"); setStorageFilter("All storage"); }}>{t("Clear filters")}</button></div>}
         </section>
         <form className={`panel customer-order-cart${isOrderSheetOpen ? " customer-order-sheet-open" : ""}`} onSubmit={placeOrder} role={isOrderSheetOpen ? "dialog" : undefined} aria-modal={isOrderSheetOpen ? "true" : undefined} aria-labelledby="customer-order-title">
@@ -841,12 +1028,48 @@ function CustomerPortal({
         <Button type="button" className="customer-account-mobile-logout" variant="outline" onClick={onSignOut}><LogOut size={16} />{t("Log out")}</Button>
       </form>}
     </main>
+    <footer className="customer-store-footer">
+      <span>© {new Date().getFullYear()} {portal.organization.name} · {t("Online store")}</span>
+      <nav aria-label={t("Store footer navigation")}>
+        {["Shop", "Inventory", "About us", "Contact", "Orders"].map((id) => <button key={id} type="button" onClick={() => selectTab(id)}>{t(id)}</button>)}
+      </nav>
+    </footer>
+    {detailsProduct && <div className="modal-backdrop customer-product-details-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setDetailsProduct(null); }}>
+      <section className="modal customer-product-details-modal" role="dialog" aria-modal="true" aria-labelledby="customer-product-details-title">
+        <div className="modal-header"><div><span className="eyebrow">{t(detailsProduct.category)}</span><h2 id="customer-product-details-title">{detailsProduct.name}</h2></div><button type="button" className="icon-button" autoFocus onClick={() => setDetailsProduct(null)} aria-label={t("Close dialog")}><X size={19} /></button></div>
+        <div className="customer-product-details-layout">
+          <div className={`customer-product-details-image ${detailsProduct.color}`}><ProductArtwork product={detailsProduct} variant="customer-detail" /></div>
+          <div className="customer-product-details-info">
+            <strong className="customer-product-details-price">{moneyText(detailsProduct.price)}</strong>
+            <p>{t("Select a pickup branch to check availability and add this item to your order.")}</p>
+            <ProductSpecifications product={detailsProduct} />
+            {detailsProduct.sku && <p className="customer-product-sku">{t("SKU")}: {detailsProduct.sku}</p>}
+          </div>
+        </div>
+        <section className="customer-product-availability">
+          <h3>{t("Availability by branch")}</h3>
+          {portal.branches.map((branch) => {
+            const quantity = Number(detailsProduct.branchStocks.find((stock) => stock.branchId === branch.id)?.quantity || 0);
+            const cartQuantity = branchId === branch.id ? cart.find((item) => item.id === detailsProduct.id)?.quantity || 0 : 0;
+            return <div className="customer-product-branch-row" key={branch.id}>
+              <span><strong>{branch.name}</strong><small>{quantity > 0 ? t("{count} available", { count: quantity.toLocaleString(locale) }) : t("Currently unavailable")}</small></span>
+              <Button type="button" icon={ShoppingCart} disabled={quantity < 1 || cartQuantity >= quantity || cartQuantity >= 99} onClick={() => orderFromProductDetails(detailsProduct, branch.id)}>{t("Order from this branch")}</Button>
+            </div>;
+          })}
+        </section>
+      </section>
+    </div>}
     {toast && <div role="status" className="toast"><Check size={17} />{toast}</div>}
     </div>
-    <nav className="customer-mobile-nav" aria-label={t("Customer account sections")}>
-      {tabs.map(({ id, icon: Icon }) => <button key={id} type="button" className={tab === id ? "selected" : ""} aria-current={tab === id ? "page" : undefined} onClick={() => selectTab(id)}>
-        <Icon size={20} /><span>{t(id)}</span>{id === "Shop" && cartItemCount > 0 && <i>{cartItemCount}</i>}
-      </button>)}
+    <nav className="customer-mobile-nav" aria-label={t("Store navigation")}>
+      {mobileTabs.map(({ id, icon: Icon }) => id === "More"
+        ? <button key={id} type="button" className={isMoreMenuOpen || ["About us", "Contact", "My account"].includes(tab) ? "selected" : ""} aria-controls="customer-mobile-more-menu" aria-expanded={isMoreMenuOpen} onClick={() => setIsMoreMenuOpen((open) => !open)}>
+          <Icon size={20} /><span>{t(id)}</span>
+        </button>
+        : <button key={id} type="button" className={tab === id ? "selected" : ""} aria-current={tab === id ? "page" : undefined} onClick={() => selectTab(id)}>
+          <Icon size={20} /><span>{t(id)}</span>{id === "Shop" && cartItemCount > 0 && <i>{cartItemCount}</i>}
+        </button>)}
+      {isMoreMenuOpen && <div id="customer-mobile-more-menu" className="customer-mobile-more-menu" role="menu">{tabs.filter(({ id }) => ["About us", "Contact", "My account"].includes(id)).map(({ id, icon: Icon }) => <button key={id} type="button" role="menuitem" onClick={() => selectTab(id)}><Icon size={17} />{t(id)}</button>)}</div>}
     </nav>
   </div>;
 }
@@ -1025,7 +1248,7 @@ function ProductPage({ products, customers, customerId, setCustomerId, branchId,
   </div>;
 }
 
-function InventoryPage({ products, branches, branchId, onBranchChange, onRestock, onDeleteProduct, currency, canRestock, isAdmin, busy }) {
+function InventoryPage({ products, branches, transfers, profile, branchId, onBranchChange, onRestock, onTransfer, onTransferAction, onDeleteProduct, currency, canRestock, isAdmin, busy }) {
   const { t, locale } = useLanguage();
   const [query, setQuery] = useState("");
   const [stockFilter, setStockFilter] = useState("all");
@@ -1074,6 +1297,7 @@ function InventoryPage({ products, branches, branchId, onBranchChange, onRestock
   const filtered = branchProducts.filter((product) => `${product.name} ${product.brand || ""} ${product.model || ""} ${product.deviceColor || ""} ${product.storageGb || ""} ${product.sku} ${product.category}`.toLowerCase().includes(query.toLowerCase()));
   const inventoryActions = <div className="inventory-heading-actions">
     {isAdmin && branches.length > 1 && <Button variant="outline" icon={Building2} onClick={() => onBranchChange(showAllBranches ? previousBranchId.current || branches[0].id : "all")}>{t(showAllBranches ? "Back to selected branch" : "Back to all branches")}</Button>}
+    {canRestock && !showAllBranches && <Button variant="outline" icon={Truck} onClick={onTransfer} disabled={busy || !products.length}>{t("Transfer stock")}</Button>}
     {canRestock && !showAllBranches && <Button icon={SlidersHorizontal} onClick={() => onRestock(null)} disabled={!products.length || busy}>{t("Adjust inventory")}</Button>}
   </div>;
   return <div className="page-content">
@@ -1091,7 +1315,7 @@ function InventoryPage({ products, branches, branchId, onBranchChange, onRestock
         {branches.map((branch) => {
           const branchStock = products.reduce((sum, product) => sum + stockAtBranch(product, branch.id), 0);
           const branchSales = products.reduce((sum, product) => sum + soldAtBranch(product, branch.id), 0);
-          return <button type="button" className="inventory-branch-button" key={branch.id} aria-label={t("Open inventory for {branch}", { branch: branch.name })} onClick={() => { setStockFilter("in-stock"); onBranchChange(branch.id); }}>
+          return <button type="button" className="inventory-branch-button" key={branch.id} aria-label={t("Open inventory for {branch}", { branch: branch.name })} onClick={() => { setStockFilter("all"); onBranchChange(branch.id); }}>
             <span className="inventory-branch-button-top"><span className="inventory-branch-button-icon"><Building2 size={18} /></span><strong>{branch.name}</strong><ChevronRight size={17} /></span>
             <span className="inventory-branch-button-metrics"><span><small>{t("Stock units")}</small><strong>{branchStock.toLocaleString(locale)}</strong></span><span><small>{t("Sold this month")}</small><strong>{monthlySalesLoading || monthlySalesError ? "-" : branchSales.toLocaleString(locale)}</strong></span></span>
             <small className="inventory-branch-button-foot">{t("Available products: {count}", { count: products.filter((product) => stockAtBranch(product, branch.id) > 0).length.toLocaleString(locale) })}</small>
@@ -1154,6 +1378,104 @@ function InventoryPage({ products, branches, branchId, onBranchChange, onRestock
         })}</tbody>
       </table>{filtered.length === 0 && <p className="empty-note">{stockFilter === "in-stock" && !showAllBranches && !query ? t("No products are currently in stock at this branch.") : t("No products match your search.")}</p>}</div>
     </section>
+    <InventoryTransferList transfers={transfers} branchId={branchId} profile={profile} onTransferAction={onTransferAction} busy={busy} />
+  </div>;
+}
+
+function InventoryTransferList({ transfers, branchId, profile, onTransferAction, busy }) {
+  const { t, locale } = useLanguage();
+  const isAdmin = profile.role === "admin";
+  const canApprove = ["admin", "manager"].includes(profile.role);
+  const canProcess = ["admin", "manager", "inventory_officer"].includes(profile.role);
+  const branchTransfers = transfers.filter((transfer) => branchId === "all"
+    || transfer.source_branch_id === branchId
+    || transfer.destination_branch_id === branchId);
+  return <section className="panel inventory-transfer-panel">
+    <div className="panel-heading"><div><h2>{t("Branch transfers")}</h2><p>{t("Track requests, dispatches, and arrivals between branches.")}</p></div><span className="transfer-count">{branchTransfers.length.toLocaleString(locale)}</span></div>
+    {branchTransfers.length > 0
+      ? <div className="inventory-transfer-list">{branchTransfers.map((transfer) => {
+        const canActAtSource = isAdmin || profile.branch_id === transfer.source_branch_id;
+        const canActAtDestination = isAdmin || profile.branch_id === transfer.destination_branch_id;
+        const actions = transfer.status === "requested" && canApprove && canActAtSource
+          ? [{ action: "approve", label: "Approve", icon: Check }, { action: "reject", label: "Reject", icon: X }]
+          : transfer.status === "approved" && canProcess && canActAtSource
+            ? [{ action: "dispatch", label: "Dispatch", icon: Truck }]
+            : transfer.status === "dispatched" && canProcess && canActAtDestination
+              ? [{ action: "receive", label: "Receive transfer", icon: Package }]
+              : [];
+        return <article className="inventory-transfer-card" key={transfer.id}>
+          <div className="inventory-transfer-route"><strong>{transfer.sourceBranchName}</strong><Truck size={16} aria-hidden="true" /><strong>{transfer.destinationBranchName}</strong><span className={`status-pill ${transfer.status === "dispatched" || transfer.status === "requested" ? "pending" : "completed"}`}><i />{t(({ requested: "Requested", approved: "Approved", dispatched: "In transit" })[transfer.status] || transfer.status)}</span></div>
+          <p className="inventory-transfer-items">{transfer.items.map((item) => `${item.productName} × ${item.quantity.toLocaleString(locale)}`).join(", ")}</p>
+          {transfer.notes && <p className="inventory-transfer-notes">{transfer.notes}</p>}
+          <div className="inventory-transfer-footer"><small>{formatLocalDate(transfer.requested_at, locale, true)}</small>{actions.length > 0 && <div className="inventory-transfer-actions">{actions.map(({ action, label, icon }) => <Button key={action} variant={action === "reject" ? "outline" : "primary"} icon={icon} onClick={() => onTransferAction(transfer, action)} disabled={busy}>{t(label)}</Button>)}</div>}</div>
+        </article>;
+      })}</div>
+      : <p className="empty-note">{t("No active transfers for this branch.")}</p>}
+  </section>;
+}
+
+function TransferModal({ products, branches, transferBranches, transferBranchError, sourceBranchId, onClose, onSave, busy, error }) {
+  const { t, locale } = useLanguage();
+  const [values, setValues] = useState({ destinationBranchId: "", productId: "", quantity: "1", serialIds: [], notes: "" });
+  const [serials, setSerials] = useState([]);
+  const [serialLoading, setSerialLoading] = useState(false);
+  const [serialError, setSerialError] = useState("");
+  const sourceBranch = branches.find((branch) => branch.id === sourceBranchId);
+  const destinationBranches = transferBranches.filter((branch) => branch.id !== sourceBranchId);
+  const selectedProduct = products.find((product) => product.id === values.productId);
+  const availableAtSource = selectedProduct?.branchStocks?.find((stock) => stock.branchId === sourceBranchId)?.quantity ?? selectedProduct?.stock ?? 0;
+  const change = (field) => (event) => setValues((current) => ({ ...current, [field]: event.target.value }));
+  useEffect(() => {
+    let active = true;
+    setSerials([]);
+    setSerialError("");
+    setValues((current) => ({ ...current, serialIds: [] }));
+    if (!selectedProduct?.is_serialized) {
+      setSerialLoading(false);
+      return () => { active = false; };
+    }
+    setSerialLoading(true);
+    loadAvailableTransferSerials({ branchId: sourceBranchId, productId: selectedProduct.id })
+      .then((availableSerials) => { if (active) setSerials(availableSerials); })
+      .catch((loadError) => { if (active) setSerialError(loadError.message || "Unable to load available serial numbers."); })
+      .finally(() => { if (active) setSerialLoading(false); });
+    return () => { active = false; };
+  }, [selectedProduct?.id, selectedProduct?.is_serialized, sourceBranchId]);
+  const quantity = selectedProduct?.is_serialized ? values.serialIds.length : Number(values.quantity);
+  const toggleSerial = (serialId, checked) => setValues((current) => ({
+    ...current,
+    serialIds: checked ? [...current.serialIds, serialId] : current.serialIds.filter((id) => id !== serialId),
+  }));
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) onClose(); }}>
+    <form className="modal inventory-transfer-modal" onSubmit={(event) => {
+      event.preventDefault();
+      onSave({
+        sourceBranchId,
+        destinationBranchId: values.destinationBranchId,
+        productId: values.productId,
+        quantity,
+        serialIds: values.serialIds,
+        notes: values.notes,
+      });
+    }} role="dialog" aria-modal="true" aria-labelledby="inventory-transfer-title">
+      <div className="modal-header"><div><span className="eyebrow">{t("STOCK CONTROL")}</span><h2 id="inventory-transfer-title">{t("Transfer stock")}</h2></div><button type="button" className="icon-button" onClick={onClose} aria-label={t("Close dialog")} disabled={busy}><X size={19} /></button></div>
+      <p className="inventory-transfer-modal-route">{t("Moving stock from")} <strong>{sourceBranch?.name || t("Selected branch")}</strong> {t("to another branch.")}</p>
+      <label className="form-field"><span>{t("Destination branch")}</span><select autoFocus required value={values.destinationBranchId} onChange={change("destinationBranchId")} disabled={Boolean(transferBranchError) || !destinationBranches.length}><option value="" disabled>{t("Choose a destination branch")}</option>{destinationBranches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}</select></label>
+      {transferBranchError && <p className="form-error" role="alert">{t(transferBranchError)}</p>}
+      {!transferBranchError && !destinationBranches.length && <p className="empty-note">{t("No other active branches are available.")}</p>}
+      <label className="form-field"><span>{t("Mobile product")}</span><select required value={values.productId} onChange={(event) => setValues((current) => ({ ...current, productId: event.target.value, quantity: "1", serialIds: [] }))}><option value="" disabled>{t("Choose a product")}</option>{products.filter((product) => (product.branchStocks?.find((stock) => stock.branchId === sourceBranchId)?.quantity ?? product.stock) > 0).map((product) => <option key={product.id} value={product.id}>{product.name} · {t("{count} in stock", { count: (product.branchStocks?.find((stock) => stock.branchId === sourceBranchId)?.quantity ?? product.stock).toLocaleString(locale) })}</option>)}</select></label>
+      {selectedProduct && <p className="restock-product">{selectedProduct.name} · {t("Available at source")}: {availableAtSource.toLocaleString(locale)}</p>}
+      {selectedProduct?.is_serialized
+        ? <section className="transfer-serial-picker"><strong>{t("Select the phone serial numbers")}</strong>{serialLoading ? <p className="empty-note">{t("Loading available serial numbers...")}</p> : serialError ? <p className="form-error" role="alert">{t(serialError)}</p> : serials.length > 0 ? <div className="transfer-serial-list">{serials.map((serial) => {
+          const label = serial.serial_number || serial.imei;
+          return <label key={serial.id}><input type="checkbox" checked={values.serialIds.includes(serial.id)} onChange={(event) => toggleSerial(serial.id, event.target.checked)} /><span>{label}{serial.imei && serial.serial_number && <small>{t("IMEI")}: {serial.imei}</small>}</span></label>;
+        })}</div> : <p className="form-error" role="alert">{t("No available serialized phones were found at this branch.")}</p>}<small>{t("Selected phones")}: {quantity.toLocaleString(locale)}</small></section>
+        : <label className="form-field"><span>{t("Quantity to transfer")}</span><input type="number" min="1" max={availableAtSource} step="1" required value={values.quantity} onChange={change("quantity")} disabled={!selectedProduct} /></label>}
+      <label className="form-field"><span>{t("Transfer notes")} <small>({t("optional")})</small></span><textarea rows={3} maxLength={500} value={values.notes} onChange={change("notes")} /></label>
+      <p className="user-invite-note">{t("A transfer request must be approved and dispatched before the destination branch can receive stock.")}</p>
+      {error && <p className="form-error" role="alert">{t(error)}</p>}
+      <div className="modal-actions"><Button type="button" variant="outline" onClick={onClose} disabled={busy}>{t("Cancel")}</Button><Button type="submit" icon={Truck} disabled={busy || Boolean(transferBranchError) || !destinationBranches.length || serialLoading || Boolean(serialError) || !values.destinationBranchId || !selectedProduct || quantity < 1 || quantity > availableAtSource || (selectedProduct.is_serialized && quantity !== values.serialIds.length)}>{busy ? t("Saving...") : t("Request transfer")}</Button></div>
+    </form>
   </div>;
 }
 
@@ -1167,6 +1489,8 @@ function GenericPage({ page, workspace, onOpenModal, onSaveSettings, onAssignBra
   const [name, setName] = useState(workspace.organization.name);
   const [taxRate, setTaxRate] = useState((Number(workspace.organization.tax_rate) * 100).toString());
   const [currency, setCurrency] = useState(workspace.organization.currency);
+  const [storefrontEmail, setStorefrontEmail] = useState(workspace.organization.storefront_email || "");
+  const [storefrontPhone, setStorefrontPhone] = useState(workspace.organization.storefront_phone || "");
   const [telebirrAccountName, setTelebirrAccountName] = useState(workspace.organization.telebirr_account_name || "");
   const [telebirrAccountNumber, setTelebirrAccountNumber] = useState(workspace.organization.telebirr_account_number || "");
   const [cbeBirrAccountName, setCbeBirrAccountName] = useState(workspace.organization.cbe_birr_account_name || "");
@@ -1252,9 +1576,12 @@ function GenericPage({ page, workspace, onOpenModal, onSaveSettings, onAssignBra
   const description = t(descriptionKey);
   if (page === "Settings") return <div className="page-content">
     <PageHeading eyebrow={eyebrow} title={title} description={description} />
-    <form className="panel settings-form" onSubmit={(event) => { event.preventDefault(); onSaveSettings({ name, taxRate: Number(taxRate) / 100, currency, telebirrAccountName, telebirrAccountNumber, cbeBirrAccountName, cbeBirrAccountNumber }); }}>
+    <form className="panel settings-form" onSubmit={(event) => { event.preventDefault(); onSaveSettings({ name, taxRate: Number(taxRate) / 100, currency, storefrontEmail, storefrontPhone, telebirrAccountName, telebirrAccountNumber, cbeBirrAccountName, cbeBirrAccountNumber }); }}>
       <label className="form-field"><span>{t("Business name")}</span><input value={name} onChange={(event) => setName(event.target.value)} required maxLength={120} /></label>
       <div className="form-row"><label className="form-field"><span>{t("Sales tax (%)")}</span><input type="number" min="0" max="100" step="0.01" value={taxRate} onChange={(event) => setTaxRate(event.target.value)} required /></label><label className="form-field"><span>{t("Currency")}</span><select value={currency} onChange={(event) => setCurrency(event.target.value)}><option value="USD">{t("USD — US Dollar")}</option><option value="ETB">{t("ETB — Ethiopian Birr")}</option><option value="KES">{t("KES — Kenyan Shilling")}</option><option value="UGX">{t("UGX — Ugandan Shilling")}</option><option value="TZS">{t("TZS — Tanzanian Shilling")}</option></select></label></div>
+      <h2>{t("Storefront contact details")}</h2>
+      <p className="user-invite-note">{t("Customers will see these public contact details on the Contact page.")}</p>
+      <div className="form-row"><label className="form-field"><span>{t("Public contact email")}</span><input type="email" autoComplete="email" value={storefrontEmail} onChange={(event) => setStorefrontEmail(event.target.value)} maxLength={254} /></label><label className="form-field"><span>{t("Public contact phone")}</span><input type="tel" autoComplete="tel" value={storefrontPhone} onChange={(event) => setStorefrontPhone(event.target.value)} maxLength={40} /></label></div>
       <h2>{t("Customer transfer accounts")}</h2>
       <p className="user-invite-note">{t("Customers will see these account details when they choose a manual Telebirr or CBE Birr transfer. Staff must verify each reference in the provider account.")}</p>
       <div className="form-row"><label className="form-field"><span>{t("Telebirr account name")}</span><input value={telebirrAccountName} onChange={(event) => setTelebirrAccountName(event.target.value)} maxLength={120} /></label><label className="form-field"><span>{t("Telebirr account number")}</span><input inputMode="tel" value={telebirrAccountNumber} onChange={(event) => setTelebirrAccountNumber(event.target.value)} maxLength={80} /></label></div>
@@ -1415,7 +1742,7 @@ function SaleModal({ branches, products, customers, branchId, taxRate, currency,
   </div>;
 }
 
-function Modal({ type, record, branches = [], products = [], branchId, onClose, onSave, busy, error }) {
+function Modal({ type, record, branches = [], products = [], onClose, onSave, busy, error }) {
   const { t, locale } = useLanguage();
   const [imageFile, setImageFile] = useState(null);
   const [imageError, setImageError] = useState("");
@@ -1424,13 +1751,12 @@ function Modal({ type, record, branches = [], products = [], branchId, onClose, 
     name: record?.name || "",
     sku: "",
     productId: record?.id || "",
-    adjustmentType: "add",
     category: type === "expense" ? "Rent" : "Phones",
     brand: "",
     model: "",
     color: "",
     storageGb: "",
-    branchId: branchId && branchId !== "all" ? branchId : branches[0]?.id || "",
+    branchStocks: branches.map((branch) => ({ branchId: branch.id, quantity: "0" })),
     price: "",
     cost: "",
     quantity: "",
@@ -1448,10 +1774,19 @@ function Modal({ type, record, branches = [], products = [], branchId, onClose, 
     return () => URL.revokeObjectURL(previewUrl);
   }, [imageFile]);
   const set = (key) => (event) => setValues((current) => ({ ...current, [key]: event.target.value }));
+  const setBranchStock = (branchId) => (event) => {
+    const quantity = event.target.value;
+    setValues((current) => ({
+      ...current,
+      branchStocks: current.branchStocks.map((stock) => stock.branchId === branchId
+        ? { ...stock, quantity }
+        : stock),
+    }));
+  };
+  const totalOpeningStock = values.branchStocks.reduce((total, stock) => total + (Number(stock.quantity) || 0), 0);
   const stockProduct = type === "restock"
     ? record || products.find((product) => product.id === values.productId)
     : null;
-  const reducingStock = type === "restock" && values.adjustmentType === "reduce";
   const selectImage = (event) => {
     const file = event.target.files?.[0] || null;
     event.target.value = "";
@@ -1494,9 +1829,14 @@ function Modal({ type, record, branches = [], products = [], branchId, onClose, 
         {imageError && <p className="form-error" role="alert">{imageError}</p>}
         <small className="field-hint">{t("Customers will see this photo in the shop. If you skip it, the phone color illustration will be used.")}</small>
       </div>
-      <label className="form-field"><span>{t("Assign to branch")}</span><select required value={values.branchId} onChange={set("branchId")}><option value="" disabled>{t("Select branch")}</option>{branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}</select><small className="field-hint">{t("The product is available in every branch; opening stock is assigned only to this branch.")}</small></label>
       <div className="form-row"><label className="form-field"><span>{t("Selling price")}</span><input type="number" min="0.01" step="0.01" required value={values.price} onChange={set("price")} /></label><label className="form-field"><span>{t("Cost price")}</span><input type="number" min="0" step="0.01" required value={values.cost} onChange={set("cost")} /></label></div>
-      <div className="form-row"><label className="form-field"><span>{t("Opening stock")}</span><input type="number" min="0" step="1" required value={values.quantity} onChange={set("quantity")} /></label><label className="form-field"><span>{t("Low-stock alert at")}</span><input type="number" min="0" step="1" required value={values.reorderLevel} onChange={set("reorderLevel")} /></label></div>
+      <section className="product-stock-allocation" aria-labelledby="product-stock-allocation-title">
+        <div className="product-stock-allocation-heading"><strong id="product-stock-allocation-title">{t("Opening stock by branch")}</strong><small>{t("Enter the actual opening quantity at each branch. Use 0 where there is no stock.")}</small></div>
+        {branches.length > 0
+          ? <><div className="product-stock-branch-grid">{branches.map((branch) => <label className="product-stock-branch-field" key={branch.id}><span>{branch.name}</span><input type="number" min="0" max="2147483647" step="1" required value={values.branchStocks.find((stock) => stock.branchId === branch.id)?.quantity ?? "0"} onChange={setBranchStock(branch.id)} /></label>)}</div><small className="product-stock-allocation-total">{t("Total opening stock")}: {totalOpeningStock.toLocaleString(locale)}</small></>
+          : <p className="form-error" role="alert">{t("No active branches are available.")}</p>}
+      </section>
+      <label className="form-field"><span>{t("Low-stock alert at")}</span><input type="number" min="0" step="1" required value={values.reorderLevel} onChange={set("reorderLevel")} /></label>
     </>}
     {type === "expense" && <><label className="form-field"><span>{t("Expense description")}</span><input autoFocus required value={values.name} onChange={set("name")} placeholder={t("e.g. Store rent")} /></label><div className="form-row"><label className="form-field"><span>{t("Amount")}</span><input type="number" min="0.01" step="0.01" required value={values.amount} onChange={set("amount")} /></label><label className="form-field"><span>{t("Category")}</span><select value={values.category} onChange={set("category")}><option value="Rent">{t("Rent")}</option><option value="Utilities">{t("Utilities")}</option><option value="Transport">{t("Transport")}</option><option value="Supplies">{t("Supplies")}</option><option value="Payroll">{t("Payroll")}</option><option value="Other">{t("Other")}</option></select></label></div></>}
     {type === "branch" && <><label className="form-field"><span>{t("Branch name")}</span><input autoFocus required maxLength={120} value={values.name} onChange={set("name")} placeholder={t("e.g. City Center")} /></label><label className="form-field"><span>{t("Address (optional)")}</span><input value={values.address} onChange={set("address")} placeholder={t("Street, city")} /></label><p className="empty-note">{t("A stock record will be created for each active product at this branch.")}</p></>}
@@ -1506,12 +1846,10 @@ function Modal({ type, record, branches = [], products = [], branchId, onClose, 
         setValues((current) => ({ ...current, productId: event.target.value, quantity: "", reorderLevel: String(selected?.reorderLevel ?? 3) }));
       }}><option value="" disabled>{t("Choose a product")}</option>{products.map((product) => <option key={product.id} value={product.id}>{product.name} · {t("{count} in stock", { count: product.stock.toLocaleString(locale) })}</option>)}</select></label>}
       {stockProduct && <p className="restock-product">{stockProduct.name} · {t("Current stock")}: {stockProduct.stock.toLocaleString(locale)}</p>}
-      <label className="form-field"><span>{t("Stock action")}</span><select value={values.adjustmentType} onChange={(event) => setValues((current) => ({ ...current, adjustmentType: event.target.value, quantity: "" }))}><option value="add">{t("Receive stock")}</option><option value="reduce" disabled={!stockProduct || stockProduct.stock < 1}>{t("Reduce stock")}</option></select></label>
-      <div className="form-row"><label className="form-field"><span>{t(reducingStock ? "Units to remove" : "Units received")}</span><input autoFocus={Boolean(record)} type="number" min="1" max={reducingStock ? stockProduct?.stock : undefined} step="1" required value={values.quantity} onChange={set("quantity")} disabled={!stockProduct} /></label><label className="form-field"><span>{t("New low-stock alert")}</span><input type="number" min="0" step="1" required value={values.reorderLevel} onChange={set("reorderLevel")} disabled={!stockProduct} /></label></div>
-      {reducingStock && <p className="stock-adjustment-warning">{t("Stock reductions are logged as adjustments and do not change sales or profit totals.")}</p>}
+      <div className="form-row"><label className="form-field"><span>{t("Units received")}</span><input autoFocus={Boolean(record)} type="number" min="1" max="2147483647" step="1" required value={values.quantity} onChange={set("quantity")} disabled={!stockProduct} /></label><label className="form-field"><span>{t("New low-stock alert")}</span><input type="number" min="0" step="1" required value={values.reorderLevel} onChange={set("reorderLevel")} disabled={!stockProduct} /></label></div>
     </>}
     {error && <p className="form-error" role="alert">{t(error)}</p>}
-    <div className="modal-actions"><Button type="button" variant="outline" onClick={onClose} disabled={busy}>{t("Cancel")}</Button><Button type="submit" disabled={busy || Boolean(imageError) || (type === "restock" && (!stockProduct || (reducingStock && Number(values.quantity) > stockProduct.stock)))}>{busy ? t("Saving...") : t(type === "product" && imageFile ? "Add product with photo" : type === "product" ? "Add product" : type === "restock" ? "Save stock adjustment" : "Save")}</Button></div>
+    <div className="modal-actions"><Button type="button" variant="outline" onClick={onClose} disabled={busy}>{t("Cancel")}</Button><Button type="submit" disabled={busy || Boolean(imageError) || (type === "restock" && !stockProduct)}>{busy ? t("Saving...") : t(type === "product" && imageFile ? "Add product with photo" : type === "product" ? "Add product" : type === "restock" ? "Save stock adjustment" : "Save")}</Button></div>
   </form></div>;
 }
 
@@ -1839,6 +2177,7 @@ function App() {
   const [loading, setLoading] = useState(isSupabaseConfigured);
   const [error, setError] = useState("");
   const [paymentMethod, setPaymentMethod] = useState("cash");
+  const lastBackgroundRefresh = useRef(0);
 
   const notify = (message) => {
     setToast(t(message));
@@ -1957,6 +2296,47 @@ function App() {
     };
   }, [session?.user?.id, branchId]);
 
+  useEffect(() => {
+    if (!session?.user?.id) return undefined;
+    let active = true;
+    const refreshVisibleWorkspace = async () => {
+      if (document.visibilityState !== "visible" || busy || loading) return;
+      const now = Date.now();
+      if (now - lastBackgroundRefresh.current < 10000) return;
+      lastBackgroundRefresh.current = now;
+      try {
+        if (session.user.user_metadata?.account_type === "customer") {
+          const nextPortal = await withTimeout(
+            loadCustomerPortal(),
+            15000,
+            "Refreshing the product catalog took too long. Try again.",
+          );
+          if (active) setCustomerPortal(nextPortal);
+          return;
+        }
+        const nextWorkspace = await withTimeout(
+          loadWorkspace(session.user.id, branchId),
+          15000,
+          "Refreshing the branch workspace took too long. Try again.",
+        );
+        if (!active) return;
+        nextWorkspace.profile.organization_name = nextWorkspace.organization.name;
+        setWorkspace(nextWorkspace);
+      } catch (refreshError) {
+        if (active) setError(refreshError.message || "Unable to refresh the latest products and stock.");
+      }
+    };
+    const refreshTimer = window.setInterval(refreshVisibleWorkspace, 15000);
+    window.addEventListener("focus", refreshVisibleWorkspace);
+    document.addEventListener("visibilitychange", refreshVisibleWorkspace);
+    return () => {
+      active = false;
+      window.clearInterval(refreshTimer);
+      window.removeEventListener("focus", refreshVisibleWorkspace);
+      document.removeEventListener("visibilitychange", refreshVisibleWorkspace);
+    };
+  }, [session?.user?.id, session?.user?.user_metadata?.account_type, branchId, busy, loading]);
+
   const runOperation = async (operation, successMessage, refreshBranchId = branchId) => {
     setBusy(true);
     setError("");
@@ -2050,9 +2430,22 @@ function App() {
     if (modal?.type === "editUser") {
       return runOperation(() => updateTeamMember({ userId: modal.record.id, ...values }), "Team member updated successfully.");
     }
+    if (modal?.type === "transfer") {
+      const sourceProduct = products.find((product) => product.id === values.productId);
+      const sourceQuantity = sourceProduct?.branchStocks?.find((stock) => stock.branchId === values.sourceBranchId)?.quantity ?? sourceProduct?.stock ?? 0;
+      if (!sourceProduct || !Number.isSafeInteger(values.quantity) || values.quantity < 1 || values.quantity > sourceQuantity) {
+        setError(t("Transfer quantity must be a positive whole number within source stock."));
+        return false;
+      }
+      if (sourceProduct.is_serialized && values.serialIds.length !== values.quantity) {
+        setError(t("Select a serial number for each phone being transferred."));
+        return false;
+      }
+      return runOperation(() => createInventoryTransfer(values), "Transfer request sent for approval.");
+    }
     if (modal?.type === "product") {
-      if (!values.branchId) {
-        setError("Select a branch before adding the product.");
+      if (!values.branchStocks?.length) {
+        setError("No active branches are available.");
         return false;
       }
       if (!values.name?.trim()) {
@@ -2061,7 +2454,10 @@ function App() {
       }
       return runOperation(() => createProduct({
         organizationId: workspace.profile.organization_id,
-        branchId: values.branchId,
+        branchStocks: values.branchStocks.map((stock) => ({
+          branchId: stock.branchId,
+          quantity: Number(stock.quantity),
+        })),
         sku: values.sku,
         name: values.name,
         category: values.category,
@@ -2072,9 +2468,8 @@ function App() {
         imageFile: values.imageFile,
         price: Number(values.price),
         cost: Number(values.cost),
-        quantity: Number(values.quantity),
         reorderLevel: Number(values.reorderLevel),
-      }), "Product added successfully and assigned to the selected branch.", branchId === "all" ? "all" : values.branchId);
+      }), "Product added successfully. Opening stock was assigned by branch.");
     }
     if (modal?.type === "sale") {
       return runOperation(() => createSale({
@@ -2088,18 +2483,16 @@ function App() {
     if (modal?.type === "restock") {
       const quantity = Number(values.quantity);
       const stockProduct = products.find((product) => product.id === values.productId);
-      const reducingStock = values.adjustmentType === "reduce";
-      if (!stockProduct || !Number.isInteger(quantity) || quantity < 1 || (reducingStock && quantity > stockProduct.stock)) {
+      if (!stockProduct || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 2147483647) {
         setError(t("Enter a valid stock adjustment for the selected branch."));
         return;
       }
-      if (reducingStock && !window.confirm(t("Confirm stock reduction", { quantity, name: stockProduct.name }))) return;
       return runOperation(() => adjustStock({
         branchId,
         productId: values.productId,
-        quantityDelta: reducingStock ? -quantity : quantity,
+        quantityDelta: quantity,
         reorderLevel: Number(values.reorderLevel),
-      }), reducingStock ? "Stock reduced successfully." : "Inventory increased successfully.");
+      }), "Inventory increased successfully.");
     }
     if (modal?.type === "expense") {
       return runOperation(() => createExpense({
@@ -2131,6 +2524,8 @@ function App() {
     name,
     taxRate,
     currency,
+    storefrontEmail,
+    storefrontPhone,
     telebirrAccountName,
     telebirrAccountNumber,
     cbeBirrAccountName,
@@ -2140,6 +2535,8 @@ function App() {
     name,
     taxRate,
     currency,
+    storefrontEmail,
+    storefrontPhone,
     telebirrAccountName,
     telebirrAccountNumber,
     cbeBirrAccountName,
@@ -2214,6 +2611,27 @@ function App() {
     () => updateCustomerOrderStatus({ orderId, status, paymentMethod: orderPaymentMethod }),
     status === "completed" ? "Order completed and sale recorded." : `Order ${status}.`,
   );
+  const updateInventoryTransfer = (transfer, action) => {
+    if (action === "reject" && !window.confirm(t("Reject this stock transfer request?"))) return false;
+    const actions = {
+      approve: () => approveInventoryTransfer(transfer.id),
+      reject: () => rejectInventoryTransfer(transfer.id),
+      dispatch: () => dispatchInventoryTransfer(transfer.id),
+      receive: () => receiveInventoryTransfer(transfer.id),
+    };
+    const successMessages = {
+      approve: "Transfer approved.",
+      reject: "Transfer rejected.",
+      dispatch: "Transfer dispatched. Source stock was deducted.",
+      receive: "Transfer received. Destination stock was added.",
+    };
+    if (!actions[action]) {
+      setError(t("This transfer action is not available."));
+      return false;
+    }
+    const refreshBranchId = action === "receive" ? transfer.destination_branch_id : branchId;
+    return runOperation(actions[action], successMessages[action], refreshBranchId);
+  };
   const openModal = (type) => {
     if (type === "expense" && branchId === "all") {
       notify(t("Select a branch to record an expense."));
@@ -2263,7 +2681,7 @@ function App() {
   if (error && !workspace) return <main className="auth-shell"><div className="auth-card"><div className="auth-card-top"><Logo /><LanguagePicker className="auth-language" /></div><h1>{t("Workspace unavailable")}</h1><p className="form-error" role="alert">{t(error)}</p><Button variant="outline" onClick={() => supabase.auth.signOut()}>{t("Sign out")}</Button></div></main>;
   if (!workspace) return null;
 
-  const { products, sales, recentSales, branches, summary, expenses, team, customers, profile, organization } = workspace;
+  const { products, transfers, transferBranches, transferBranchError, branchInventoryError, sales, recentSales, branches, summary, expenses, team, customers, profile, organization } = workspace;
   const allowedPagesByRole = {
     admin: ["Dashboard", "Sales", "Products", "Inventory", "Expenses", "Reports", "Orders", "Users", "Branches", "Settings"],
     manager: ["Dashboard", "Sales", "Products", "Inventory", "Expenses", "Reports", "Orders"],
@@ -2292,8 +2710,15 @@ function App() {
     <main className="main-area">
       <Topbar page={activePage} onMenu={() => setSidebarOpen(true)} query={globalSearch} setQuery={setGlobalSearch} profile={profile} />
       {error && <div className="app-error" role="alert">{t(error)}</div>}
-      {activePage === "Dashboard" ? <Dashboard products={products} sales={sales} recentSales={recentSales} branches={branches} summary={summary} expenses={expenses} profile={profile} onNavigate={setPage} onViewAllSales={allowedPages.includes("Sales") ? viewAllSales : undefined} onVoidSale={profile.role === "admin" ? voidCompletedSale : undefined} onDeleteSale={profile.role === "admin" ? permanentlyDeleteSale : undefined} busy={busy} currency={organization.currency} branchId={branchId} />
-        : activePage === "Inventory" ? <InventoryPage products={products} branches={branches} branchId={workspace.branchId} onBranchChange={setBranchId} onDeleteProduct={permanentlyDeleteInventoryProduct} onRestock={(product) => {
+      {activePage === "Dashboard" ? <Dashboard products={products} sales={sales} recentSales={recentSales} branches={branches} summary={summary} expenses={expenses} profile={profile} onNavigate={setPage} onViewAllSales={allowedPages.includes("Sales") ? viewAllSales : undefined} onVoidSale={profile.role === "admin" ? voidCompletedSale : undefined} onDeleteSale={profile.role === "admin" ? permanentlyDeleteSale : undefined} busy={busy} currency={organization.currency} branchId={branchId} branchInventoryError={branchInventoryError} />
+        : activePage === "Inventory" ? <InventoryPage products={products} branches={branches} transfers={transfers} profile={profile} branchId={workspace.branchId} onBranchChange={setBranchId} onTransfer={() => {
+          if (workspace.branchId === "all") {
+            notify(t("Select a source branch before transferring stock."));
+            return;
+          }
+          setError("");
+          setModal({ type: "transfer" });
+        }} onTransferAction={updateInventoryTransfer} onDeleteProduct={permanentlyDeleteInventoryProduct} onRestock={(product) => {
           if (branchId === "all") {
             notify("Select a branch to change inventory.");
             return;
@@ -2301,7 +2726,7 @@ function App() {
           setError("");
           setModal({ type: "restock", record: product });
         }} currency={organization.currency} canRestock={canRestock} isAdmin={profile.role === "admin"} busy={busy} />
-        : activePage === "Products" ? <ProductPage products={products} customers={customers} customerId={selectedCustomerId} setCustomerId={setSelectedCustomerId} branchId={branchId} onOpenModal={() => { setError(""); setModal({ type: "product" }); }} onUpdateProductImage={updateProductPhoto} onArchiveProduct={archiveCatalogProduct} cart={cart} addToCart={addToCart} removeFromCart={removeFromCart} updateCartUnitPrice={updateCartUnitPrice} onAddNewSaleProduct={addNewSaleProduct} onCheckout={checkout} searchQuery={globalSearch} taxRate={organization.tax_rate} currency={organization.currency} paymentMethod={paymentMethod} setPaymentMethod={setPaymentMethod} busy={busy} canSell={canSell} canManageProducts={canManageProducts} canArchiveProducts={profile.role === "admin"} />
+        : activePage === "Products" ? <ProductPage products={products} customers={customers} customerId={selectedCustomerId} setCustomerId={setSelectedCustomerId} branchId={branchId} onOpenModal={() => { setError(""); setModal({ type: "product" }); }} onUpdateProductImage={updateProductPhoto} onArchiveProduct={archiveCatalogProduct} cart={cart} addToCart={addToCart} removeFromCart={removeFromCart} updateCartUnitPrice={updateCartUnitPrice} onAddNewSaleProduct={addNewSaleProduct} onCheckout={checkout} searchQuery={globalSearch} taxRate={organization.tax_rate} currency={organization.currency} paymentMethod={paymentMethod} setPaymentMethod={setPaymentMethod} busy={busy} canSell={false} canManageProducts={canManageProducts} canArchiveProducts={profile.role === "admin"} />
         : activePage === "Orders" ? <OrdersPage orders={workspace.orders} currency={organization.currency} onUpdate={updateOrder} onReviewPayment={reviewOrderPayment} busy={busy} />
             : <GenericPage key={activePage} page={activePage} workspace={workspace} onOpenModal={openModal} onAssignBranch={(record) => { setError(""); setModal({ type: "assignBranch", record }); }} onEditMember={(record) => { setError(""); setModal({ type: "editUser", record }); }} onEditCustomer={(record) => { setError(""); setModal({ type: "editCustomer", record }); }} onDeleteCustomer={deleteCustomer} onVoidSale={profile.role === "admin" ? voidCompletedSale : undefined} onDeleteSale={profile.role === "admin" ? permanentlyDeleteSale : undefined} onSaveSettings={saveSettings} busy={busy} />}
     </main>
@@ -2311,7 +2736,8 @@ function App() {
       : ["user", "assignBranch", "editUser"].includes(modal.type)
       ? <TeamMemberModal key={`${modal.type}-${modal.record?.id || "new"}`} type={modal.type} record={modal.record} branches={branches} onClose={() => setModal(null)} onSave={saveModal} onRemove={removeMember} error={error} busy={busy} />
       : modal.type === "sale" ? <SaleModal branches={branches} products={products} customers={customers} branchId={branchId} taxRate={organization.tax_rate} currency={organization.currency} onClose={() => setModal(null)} onSave={saveModal} error={error} busy={busy} />
-      : <Modal type={modal.type} record={modal.record} branches={branches} products={products} branchId={branchId} onClose={() => setModal(null)} onSave={saveModal} busy={busy} error={error} />)}
+      : modal.type === "transfer" ? <TransferModal products={products} branches={branches} transferBranches={transferBranches} transferBranchError={transferBranchError} sourceBranchId={branchId} onClose={() => setModal(null)} onSave={saveModal} busy={busy} error={error} />
+      : <Modal type={modal.type} record={modal.record} branches={branches} products={products} onClose={() => setModal(null)} onSave={saveModal} busy={busy} error={error} />)}
     {toast && <div role="status" className="toast"><Check size={17} />{toast}</div>}
   </div>;
 }

@@ -24,8 +24,15 @@
    `202612010001_admin_void_sales.sql`,
    `202612010002_admin_permanent_sale_delete.sql`,
    `202612010003_public_customer_storefront.sql`,
-   `202612030001_customer_preferred_branch.sql`, and
-   `202612030002_product_delete_preserve_history.sql`.
+   `202612030001_customer_preferred_branch.sql`,
+   `202612030002_product_delete_preserve_history.sql`,
+   `202612050001_product_branch_stock_allocation.sql`,
+   `202612050002_inventory_transfer_branch_picker.sql`,
+   `202612070001_restock_only_stock_adjustments.sql`, and
+   `202612070002_branch_sale_stock_scope.sql`,
+   `202612070003_branch_inventory_visibility.sql`,
+   `202612070004_storefront_contact_details.sql`, and
+   `202612070005_customer_portal_profile_store_details.sql`.
    For an existing project, apply only migrations that have not already run;
    do not rerun earlier migrations blindly. Apply migrations to the project
    used by both the frontend and Edge Function. The
@@ -58,6 +65,32 @@
    inventory movements, transfers, and serial history with product-name
    snapshots. Resolve open customer orders, active transfers, and reserved or
    in-transit serials before deleting a product.
+   The product-branch-stock-allocation migration lets administrators and
+   branch managers enter the actual opening quantity for each branch when
+   registering a product. Sales still deduct stock only from the branch where
+   the sale is completed.
+   On the Inventory page, **Transfer stock** sends units between branches.
+   The request must be approved and dispatched at the source before staff at
+   the destination can receive it; stock changes are recorded at dispatch and
+   receipt. Serialized phones require selecting their serial number or IMEI.
+   Apply `202612050002_inventory_transfer_branch_picker.sql` for the secure
+   destination-branch picker used by branch managers and inventory officers.
+   The restock-only stock-adjustments migration removes manual quantity
+   reductions and direct client writes to inventory. Stock can still decrease
+   at the source branch when a transfer is dispatched, and increases at the
+   destination when received; completed sales reduce only their own branch.
+   The branch-sale-stock-scope migration validates each cart item's combined
+   quantity and ensures the sale deducts inventory and records stock movements
+   only for the selected branch.
+   The branch-inventory-visibility migration lets signed-in staff see the
+   selected branch's quantity, total organization stock, and per-branch stock
+   balances for active products.
+   The storefront-contact-details migration adds optional public email and
+   phone fields to organization settings. Administrators can configure these
+   in Settings, and customers can use the links on the storefront Contact page.
+   The customer-portal-profile-store-details migration restores the store,
+   currency, payment-account, and preferred-branch fields returned by the
+   customer profile RPC. Apply it after `202612030001_customer_preferred_branch.sql`.
    The files are in `database/migrations/`, not the Supabase CLI's default
    migration folder. In the dashboard SQL Editor, open each missing file and
    run its full contents in filename order. Deploying the Edge Function does

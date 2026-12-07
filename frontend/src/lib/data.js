@@ -5,6 +5,47 @@ function unwrap(result) {
   return result.data;
 }
 
+function isMissingStorefrontContactColumns(error) {
+  const message = error?.message || "";
+  return /storefront_(email|phone).*(does not exist|could not find|schema cache)|column .*storefront_(email|phone)/i.test(message);
+}
+
+async function loadOrganizationSettings(organizationId) {
+  const result = await supabase.from("organizations")
+    .select("name, tax_rate, currency, telebirr_account_name, telebirr_account_number, cbe_birr_account_name, cbe_birr_account_number, storefront_email, storefront_phone")
+    .eq("id", organizationId)
+    .single();
+  if (!result.error) return result;
+  if (!isMissingStorefrontContactColumns(result.error)) return result;
+
+  const fallback = await supabase.from("organizations")
+    .select("name, tax_rate, currency, telebirr_account_name, telebirr_account_number, cbe_birr_account_name, cbe_birr_account_number")
+    .eq("id", organizationId)
+    .single();
+  if (fallback.error) return fallback;
+  return {
+    ...fallback,
+    data: { ...fallback.data, storefront_email: "", storefront_phone: "" },
+  };
+}
+
+async function loadCustomerStoreDetails(organizationId) {
+  const result = await supabase.from("organizations")
+    .select("name, tax_rate, currency, telebirr_account_name, telebirr_account_number, cbe_birr_account_name, cbe_birr_account_number, storefront_email, storefront_phone")
+    .eq("id", organizationId)
+    .maybeSingle();
+  if (result.error) {
+    if (!isMissingStorefrontContactColumns(result.error)) throw result.error;
+    const fallback = await supabase.from("organizations")
+      .select("name, tax_rate, currency, telebirr_account_name, telebirr_account_number, cbe_birr_account_name, cbe_birr_account_number")
+      .eq("id", organizationId)
+      .maybeSingle();
+    if (fallback.error) throw fallback.error;
+    return { ...(fallback.data || {}), storefront_email: "", storefront_phone: "" };
+  }
+  return result.data || {};
+}
+
 async function fetchAllRows(createQuery) {
   const rows = [];
   const pageSize = 1000;
@@ -244,6 +285,9 @@ export async function loadWorkspace(userId, requestedBranchId) {
     throw new Error("No accessible branch is available for this account.");
   }
   const branchIds = allBranches ? branches.map((branch) => branch.id) : [branchId];
+  const transferBranchListQuery = ["admin", "manager", "inventory_officer"].includes(profile.role)
+    ? supabase.rpc("list_inventory_transfer_branches")
+    : Promise.resolve({ data: branches, error: null });
   const recentSalesQuery = profile.role === "admin"
     ? supabase.from("sales")
       .select("id, receipt_number, customer_name, payment_method, subtotal, total, cost_total, status, created_at, cashier_id, branch_id")
@@ -284,9 +328,9 @@ export async function loadWorkspace(userId, requestedBranchId) {
   end.setDate(end.getDate() + 1);
   end.setHours(0, 0, 0, 0);
 
-  const [organizationResult, productsResult, inventoryResult, salesResult, expensesResult, teamResult, customersResult, ordersResult, recentSalesResult, recentInventoryResult] = await Promise.all([
-    supabase.from("organizations").select("name, tax_rate, currency, telebirr_account_name, telebirr_account_number, cbe_birr_account_name, cbe_birr_account_number").eq("id", profile.organization_id).single(),
-    fetchAllRows(() => supabase.from("products").select("id, sku, name, category, price, cost, active, brand, model, color, storage_gb, image_path").eq("organization_id", profile.organization_id).eq("active", true).order("name").order("id")),
+  const [organizationResult, productsResult, inventoryResult, salesResult, expensesResult, teamResult, customersResult, ordersResult, recentSalesResult, recentInventoryResult, transfersResult, transferBranchesResult, branchInventoryResult] = await Promise.all([
+    loadOrganizationSettings(profile.organization_id),
+    fetchAllRows(() => supabase.from("products").select("id, sku, name, category, price, cost, active, brand, model, color, storage_gb, image_path, is_serialized").eq("organization_id", profile.organization_id).eq("active", true).order("name").order("id")),
     fetchAllRows(() => supabase.from("inventory").select("branch_id, product_id, quantity, reorder_level").in("branch_id", branchIds).order("branch_id").order("product_id")),
     loadWorkspaceSales(),
     loadWorkspaceExpenses(),
@@ -298,6 +342,12 @@ export async function loadWorkspace(userId, requestedBranchId) {
     ),
     recentSalesQuery || Promise.resolve(null),
     recentInventoryQuery || Promise.resolve(null),
+    fetchAllRows(() => supabase.from("inventory_transfers")
+      .select("id, source_branch_id, destination_branch_id, status, notes, requested_at")
+      .in("status", ["requested", "approved", "dispatched"])
+      .order("requested_at", { ascending: false })),
+    transferBranchListQuery,
+    supabase.rpc("list_branch_inventory"),
   ]);
 
   const organization = unwrap(organizationResult);
@@ -305,6 +355,33 @@ export async function loadWorkspace(userId, requestedBranchId) {
   const customers = unwrap(customersResult);
   const rawOrders = unwrap(ordersResult);
   const rawSales = unwrap(salesResult);
+  const rawTransfers = unwrap(transfersResult);
+  let transferBranches = branches;
+  let transferBranchError = "";
+  if (transferBranchesResult.error) {
+    if (/Could not find the function|list_inventory_transfer_branches.*schema cache/i.test(transferBranchesResult.error.message || "")) {
+      transferBranchError = "Apply database migration 202612050002_inventory_transfer_branch_picker.sql to this Supabase project before using branch transfers.";
+    } else {
+      throw transferBranchesResult.error;
+    }
+  } else if (Array.isArray(transferBranchesResult.data)) {
+    transferBranches = transferBranchesResult.data;
+  } else {
+    throw new Error("The database did not return the active branches available for inventory transfers.");
+  }
+  let branchInventory = inventory;
+  let branchInventoryError = "";
+  if (branchInventoryResult.error) {
+    if (/Could not find the function|list_branch_inventory.*schema cache|function .*list_branch_inventory.*does not exist/i.test(branchInventoryResult.error.message || "")) {
+      branchInventoryError = "Apply database migration 202612070003_branch_inventory_visibility.sql to this Supabase project to see stock balances across all branches.";
+    } else {
+      throw branchInventoryResult.error;
+    }
+  } else if (Array.isArray(branchInventoryResult.data)) {
+    branchInventory = branchInventoryResult.data;
+  } else {
+    throw new Error("The database did not return branch inventory balances.");
+  }
   const rawRecentSales = recentSalesResult ? unwrap(recentSalesResult) : rawSales.slice(0, 100);
   const recentInventory = recentInventoryResult ? unwrap(recentInventoryResult) : inventory;
   const allRawSales = rawRecentSales;
@@ -312,7 +389,7 @@ export async function loadWorkspace(userId, requestedBranchId) {
     [...inventory, ...recentInventory].map((row) => [`${row.branch_id}:${row.product_id}`, Number(row.quantity)]),
   );
   const saleBranchById = new Map(allRawSales.map((sale) => [sale.id, sale.branch_id]));
-  const [orderItemResult, saleItemResult] = await Promise.all([
+  const [orderItemResult, saleItemResult, transferItemResult] = await Promise.all([
     fetchRelatedRows(rawOrders.map((order) => order.id), (orderIds) => supabase.from("customer_order_items")
         .select("order_id, product_name, quantity, unit_price, line_total")
         .in("order_id", orderIds)),
@@ -320,6 +397,11 @@ export async function loadWorkspace(userId, requestedBranchId) {
       ? fetchSaleItemRows((columns) => supabase.from("sale_items")
         .select(columns)
         .in("sale_id", allRawSales.map((sale) => sale.id)))
+      : Promise.resolve({ data: [], error: null }),
+    rawTransfers.length
+      ? fetchRelatedRows(rawTransfers.map((transfer) => transfer.id), (transferIds) => supabase.from("inventory_transfer_items")
+        .select("transfer_id, product_id, quantity, serial_ids")
+        .in("transfer_id", transferIds))
       : Promise.resolve({ data: [], error: null }),
   ]);
   const itemsByOrder = new Map();
@@ -354,7 +436,7 @@ export async function loadWorkspace(userId, requestedBranchId) {
     });
     itemsBySale.set(item.sale_id, items);
   });
-  const branchesById = new Map(branches.map((branch) => [branch.id, branch.name]));
+  const branchesById = new Map([...branches, ...transferBranches].map((branch) => [branch.id, branch.name]));
   const customersById = new Map(customers.map((customer) => [customer.id, customer.name]));
   const orders = rawOrders.map((order) => ({
     ...order,
@@ -370,21 +452,32 @@ export async function loadWorkspace(userId, requestedBranchId) {
     p_start: start.toISOString(),
     p_end: end.toISOString(),
   })));
-  const namesByBranchId = new Map(branches.map((branch) => [branch.id, branch.name]));
+  const namesByBranchId = branchesById;
   const stockByProduct = new Map();
   inventory.forEach((row) => {
     const stockRows = stockByProduct.get(row.product_id) || [];
     stockRows.push(row);
     stockByProduct.set(row.product_id, stockRows);
   });
+  const branchStockByProduct = new Map();
+  branchInventory.forEach((row) => {
+    const stockRows = branchStockByProduct.get(row.product_id) || [];
+    stockRows.push(row);
+    branchStockByProduct.set(row.product_id, stockRows);
+  });
   const products = unwrap(productsResult).map((product) => {
-    const stockRows = stockByProduct.get(product.id) || [];
-    const stock = stockRows.reduce((total, row) => total + row.quantity, 0);
+    const allStockRows = branchStockByProduct.get(product.id) || [];
+    const stockRows = branchInventoryError
+      ? stockByProduct.get(product.id) || []
+      : allBranches
+        ? allStockRows
+        : allStockRows.filter((row) => branchIds.includes(row.branch_id));
+    const stock = stockRows.reduce((total, row) => total + Number(row.quantity), 0);
     const reorderLevel = allBranches
-      ? stockRows.reduce((total, row) => total + row.reorder_level, 0)
-      : stockRows[0]?.reorder_level ?? 0;
+      ? stockRows.reduce((total, row) => total + Number(row.reorder_level), 0)
+      : Number(stockRows[0]?.reorder_level ?? 0);
     const lowStockBranches = stockRows
-      .filter((row) => row.quantity <= row.reorder_level)
+      .filter((row) => Number(row.quantity) <= Number(row.reorder_level))
       .map((row) => namesByBranchId.get(row.branch_id));
     return {
       ...product,
@@ -395,12 +488,15 @@ export async function loadWorkspace(userId, requestedBranchId) {
       imagePath: product.image_path,
       imageUrl: getProductImageUrl(product.image_path),
       stock,
+      totalStock: branchInventoryError && !allBranches
+        ? null
+        : allStockRows.reduce((total, row) => total + Number(row.quantity), 0),
       reorderLevel,
-      branchStocks: stockRows.map((row) => ({
+      branchStocks: allStockRows.map((row) => ({
         branchId: row.branch_id,
-        branchName: namesByBranchId.get(row.branch_id) || "Branch",
-        quantity: row.quantity,
-        reorderLevel: row.reorder_level,
+        branchName: row.branch_name || namesByBranchId.get(row.branch_id) || "Branch",
+        quantity: Number(row.quantity),
+        reorderLevel: Number(row.reorder_level),
       })),
       isLowStock: allBranches ? lowStockBranches.length > 0 : stock <= reorderLevel,
       lowStockBranches,
@@ -408,6 +504,26 @@ export async function loadWorkspace(userId, requestedBranchId) {
       color: categoryColors[product.category] || "blue",
     };
   });
+
+  const productsById = new Map(products.map((product) => [product.id, product]));
+  const transferItemsByTransfer = new Map();
+  unwrap(transferItemResult).forEach((item) => {
+    const items = transferItemsByTransfer.get(item.transfer_id) || [];
+    const product = productsById.get(item.product_id);
+    items.push({
+      productId: item.product_id,
+      productName: product?.name || "Product",
+      quantity: Number(item.quantity),
+      serialIds: item.serial_ids || [],
+    });
+    transferItemsByTransfer.set(item.transfer_id, items);
+  });
+  const transfers = rawTransfers.map((transfer) => ({
+    ...transfer,
+    sourceBranchName: namesByBranchId.get(transfer.source_branch_id) || "Branch",
+    destinationBranchName: namesByBranchId.get(transfer.destination_branch_id) || "Branch",
+    items: transferItemsByTransfer.get(transfer.id) || [],
+  }));
 
   const team = teamResult.team;
   const teamById = new Map(team.map((member) => [member.id, member.full_name]));
@@ -456,8 +572,12 @@ export async function loadWorkspace(userId, requestedBranchId) {
     profile,
     organization,
     branches,
+    transferBranches,
+    transferBranchError,
+    branchInventoryError,
     branchId,
     products,
+    transfers,
     sales,
     recentSales,
     expenses,
@@ -467,6 +587,72 @@ export async function loadWorkspace(userId, requestedBranchId) {
     teamManagementError: teamResult.teamManagementError,
     summary,
   };
+}
+
+export async function loadAvailableTransferSerials({ branchId, productId }) {
+  if (!branchId || !productId) {
+    throw new Error("Select a source branch and product before loading serialized stock.");
+  }
+  const result = await fetchAllRows(() => supabase.from("product_serials")
+    .select("id, serial_number, imei")
+    .eq("branch_id", branchId)
+    .eq("product_id", productId)
+    .eq("status", "in_stock")
+    .order("serial_number"));
+  return unwrap(result);
+}
+
+export async function createInventoryTransfer({ sourceBranchId, destinationBranchId, productId, quantity, serialIds = [], notes }) {
+  if (!sourceBranchId || !destinationBranchId || sourceBranchId === destinationBranchId) {
+    throw new Error("Choose two different branches for the transfer.");
+  }
+  if (!productId || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 2147483647) {
+    throw new Error("Transfer quantity must be a positive whole number.");
+  }
+  if (!Array.isArray(serialIds) || new Set(serialIds).size !== serialIds.length) {
+    throw new Error("Serialized units must be selected only once.");
+  }
+  const { data, error } = await supabase.rpc("create_inventory_transfer", {
+    p_source_branch_id: sourceBranchId,
+    p_destination_branch_id: destinationBranchId,
+    p_items: [{ product_id: productId, quantity, serial_ids: serialIds }],
+    p_notes: notes?.trim() || null,
+  });
+  if (error) {
+    if (/Could not find the function|create_inventory_transfer.*schema cache/i.test(error.message || "")) {
+      throw new Error("Apply database migration 202611180001_inventory_foundations.sql to this Supabase project before using branch transfers.");
+    }
+    throw error;
+  }
+  return data;
+}
+
+async function updateInventoryTransfer(transferId, rpcName, params = {}) {
+  if (!transferId) throw new Error("The inventory transfer could not be identified.");
+  const { data, error } = await supabase.rpc(rpcName, { p_transfer_id: transferId, ...params });
+  if (error) {
+    if (new RegExp(`Could not find the function|${rpcName}.*schema cache`, "i").test(error.message || "")) {
+      throw new Error("Apply database migration 202611180001_inventory_foundations.sql to this Supabase project before using branch transfers.");
+    }
+    throw error;
+  }
+  return data;
+}
+
+export async function approveInventoryTransfer(transferId) {
+  return updateInventoryTransfer(transferId, "approve_inventory_transfer");
+}
+
+export async function rejectInventoryTransfer(transferId, reason = null) {
+  return updateInventoryTransfer(transferId, "reject_inventory_transfer", { p_reason: reason });
+}
+
+export async function dispatchInventoryTransfer(transferId) {
+  return updateInventoryTransfer(transferId, "dispatch_inventory_transfer");
+}
+
+export async function receiveInventoryTransfer(transferId) {
+  return updateInventoryTransfer(transferId, "receive_inventory_transfer");
 }
 
 export async function loadSalesRegister({ branchIds, branches, date }) {
@@ -707,6 +893,47 @@ export async function loadPublicCustomerStorefront(organizationId) {
   };
 }
 
+async function loadCustomerStorefront(organizationId) {
+  try {
+    return await loadPublicCustomerStorefront(organizationId);
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.startsWith("Apply database migration 202612010003_public_customer_storefront.sql")) {
+      throw error;
+    }
+
+    const [branchesResult, productsResult, inventoryResult] = await Promise.all([
+      supabase.from("branches").select("id, name").eq("organization_id", organizationId).eq("active", true).order("name"),
+      supabase.from("products").select("id, sku, name, category, price, brand, model, color, storage_gb, image_path").eq("organization_id", organizationId).eq("active", true).order("name"),
+      supabase.from("inventory").select("branch_id, product_id, quantity").eq("organization_id", organizationId),
+    ]);
+    const branches = unwrap(branchesResult);
+    const activeBranchIds = new Set(branches.map((branch) => branch.id));
+    const inventory = unwrap(inventoryResult).filter((row) => activeBranchIds.has(row.branch_id));
+    const stockByProduct = new Map();
+    inventory.forEach((row) => {
+      stockByProduct.set(row.product_id, (stockByProduct.get(row.product_id) || 0) + Number(row.quantity));
+    });
+
+    return {
+      branches,
+      products: unwrap(productsResult).map((product) => ({
+        ...product,
+        price: Number(product.price),
+        storageGb: product.storage_gb,
+        deviceColor: product.color,
+        imagePath: product.image_path,
+        imageUrl: getProductImageUrl(product.image_path),
+        stock: stockByProduct.get(product.id) || 0,
+        branchStocks: inventory
+          .filter((row) => row.product_id === product.id)
+          .map((row) => ({ branchId: row.branch_id, quantity: Number(row.quantity) })),
+        image: categoryImages[product.category] || "📦",
+        color: categoryColors[product.category] || "blue",
+      })),
+    };
+  }
+}
+
 export async function createCustomerAccount({ fullName, email, password, phone, organizationId, branchId }) {
   return teamRequest({
     action: "customer-signup",
@@ -730,54 +957,46 @@ export async function loadCustomerPortal() {
   if (!customer) {
     throw new Error("The customer profile could not be loaded for this sign-in.");
   }
-  if (!customer.organization_name || !customer.organization_currency) {
-    throw new Error("Apply database migration 202611280003_customer_portal_store_details.sql to the Supabase project configured in this app.");
-  }
-  const [branchesResult, productsResult, inventoryResult, ordersResult, salesResult] = await Promise.all([
-    supabase.from("branches").select("id, name, address").eq("organization_id", customer.organization_id).eq("active", true).order("name"),
-    supabase.from("products").select("id, sku, name, category, price, brand, model, color, storage_gb, image_path").eq("organization_id", customer.organization_id).eq("active", true).order("name"),
-    supabase.from("inventory").select("branch_id, product_id, quantity").eq("organization_id", customer.organization_id),
+  const [storefront, branchAddressesResult, productsResult, publicContact, ordersResult, salesResult] = await Promise.all([
+    loadCustomerStorefront(customer.organization_id),
+    supabase.from("branches").select("id, address").eq("organization_id", customer.organization_id).eq("active", true),
+    supabase.from("products").select("id, sku").eq("organization_id", customer.organization_id).eq("active", true),
+    loadCustomerStoreDetails(customer.organization_id),
     listCustomerOrders(
       "id, customer_id, branch_id, status, note, subtotal, tax, total, sales_id, payment_method, payment_status, payment_reference, created_at",
       { customerId: customer.id, limit: 100 },
     ),
     supabase.from("sales").select("id, receipt_number, branch_id, customer_name, payment_method, subtotal, tax, total, status, created_at").eq("customer_id", customer.id).order("created_at", { ascending: false }).limit(100),
   ]);
+  const organizationName = customer.organization_name || publicContact.name || storefront.organization?.name;
+  const organizationCurrency = customer.organization_currency || publicContact.currency || storefront.organization?.currency;
+  if (!organizationName || !organizationCurrency) {
+    throw new Error("No active store is linked to this customer account. Verify the customer's organization, confirm the organization exists, and activate at least one branch.");
+  }
   const organization = {
     id: customer.organization_id,
-    name: customer.organization_name,
-    currency: customer.organization_currency,
-    tax_rate: Number(customer.organization_tax_rate),
-    telebirr_account_name: customer.telebirr_account_name,
-    telebirr_account_number: customer.telebirr_account_number,
-    cbe_birr_account_name: customer.cbe_birr_account_name,
-    cbe_birr_account_number: customer.cbe_birr_account_number,
+    name: organizationName,
+    currency: organizationCurrency,
+    tax_rate: Number(customer.organization_tax_rate ?? publicContact.tax_rate),
+    telebirr_account_name: customer.telebirr_account_name ?? publicContact.telebirr_account_name,
+    telebirr_account_number: customer.telebirr_account_number ?? publicContact.telebirr_account_number,
+    cbe_birr_account_name: customer.cbe_birr_account_name ?? publicContact.cbe_birr_account_name,
+    cbe_birr_account_number: customer.cbe_birr_account_number ?? publicContact.cbe_birr_account_number,
+    storefront_email: publicContact.storefront_email || "",
+    storefront_phone: publicContact.storefront_phone || "",
   };
-  const branches = unwrap(branchesResult);
-  const inventory = unwrap(inventoryResult);
-  const productRows = unwrap(productsResult);
+  const branchAddresses = new Map(unwrap(branchAddressesResult).map((branch) => [branch.id, branch.address || ""]));
+  const branches = storefront.branches.map((branch) => ({
+    ...branch,
+    address: branchAddresses.get(branch.id) || "",
+  }));
   const rawOrders = unwrap(ordersResult);
   const salesRows = unwrap(salesResult);
   const branchNames = new Map(branches.map((branch) => [branch.id, branch.name]));
-  const activeBranchIds = new Set(branches.map((branch) => branch.id));
-  const stockByProduct = new Map();
-  inventory.forEach((row) => {
-    if (!activeBranchIds.has(row.branch_id)) return;
-    stockByProduct.set(row.product_id, (stockByProduct.get(row.product_id) || 0) + Number(row.quantity));
-  });
-  const products = productRows.map((product) => ({
+  const skuByProduct = new Map(unwrap(productsResult).map((product) => [product.id, product.sku]));
+  const products = storefront.products.map((product) => ({
     ...product,
-    price: Number(product.price),
-    storageGb: product.storage_gb,
-    deviceColor: product.color,
-    imagePath: product.image_path,
-    imageUrl: getProductImageUrl(product.image_path),
-    stock: stockByProduct.get(product.id) || 0,
-    branchStocks: inventory
-      .filter((row) => row.product_id === product.id && activeBranchIds.has(row.branch_id))
-      .map((row) => ({ branchId: row.branch_id, quantity: Number(row.quantity) })),
-    image: categoryImages[product.category] || "📦",
-    color: categoryColors[product.category] || "blue",
+    sku: skuByProduct.get(product.id) || "",
   }));
 
   const orderIds = rawOrders.map((order) => order.id);
@@ -914,12 +1133,23 @@ export async function updateCustomerOrderStatus({ orderId, status, paymentMethod
   }));
 }
 
-export async function createProduct({ organizationId, branchId, sku, name, category, price, cost, quantity, reorderLevel, brand, model, color, storageGb, imageFile }) {
-  if (!branchId) throw new Error("Select a branch before adding the product.");
+export async function createProduct({ organizationId, branchStocks, sku, name, category, price, cost, reorderLevel, brand, model, color, storageGb, imageFile }) {
+  if (!Array.isArray(branchStocks) || !branchStocks.length) {
+    throw new Error("Opening stock must be entered for at least one branch.");
+  }
+  const branchIds = new Set();
+  for (const stock of branchStocks) {
+    if (!stock.branchId || branchIds.has(stock.branchId)) {
+      throw new Error("Each branch must have one opening stock quantity.");
+    }
+    if (!Number.isSafeInteger(stock.quantity) || stock.quantity < 0 || stock.quantity > 2147483647) {
+      throw new Error("Opening stock must be a whole number of zero or more.");
+    }
+    branchIds.add(stock.branchId);
+  }
   if (!name?.trim()) throw new Error("Product name is required.");
   if (!Number.isFinite(price) || price <= 0) throw new Error("Selling price must be greater than zero.");
   if (!Number.isFinite(cost) || cost < 0) throw new Error("Cost price cannot be negative.");
-  if (!Number.isInteger(quantity) || quantity < 0) throw new Error("Opening stock must be a whole number of zero or more.");
   if (!Number.isInteger(reorderLevel) || reorderLevel < 0) throw new Error("Low-stock alert must be a whole number of zero or more.");
   if (storageGb !== "" && storageGb != null && (!Number.isInteger(Number(storageGb)) || Number(storageGb) <= 0)) {
     throw new Error("Storage must be a positive whole number.");
@@ -930,14 +1160,13 @@ export async function createProduct({ organizationId, branchId, sku, name, categ
     imagePath = await uploadProductImage(organizationId, imageFile);
   }
 
-  const result = await supabase.rpc("create_product_with_details", {
-    p_branch_id: branchId,
+  const result = await supabase.rpc("create_product_with_branch_stock", {
+    p_branch_stocks: branchStocks.map(({ branchId, quantity }) => ({ branch_id: branchId, quantity })),
     p_sku: sku,
     p_name: name,
     p_category: category,
     p_price: price,
     p_cost: cost,
-    p_initial_quantity: quantity,
     p_reorder_level: reorderLevel,
     p_brand: brand || null,
     p_model: model || null,
@@ -949,8 +1178,8 @@ export async function createProduct({ organizationId, branchId, sku, name, categ
     if (imagePath) {
       await removeUploadedProductImage(imagePath, result.error);
     }
-    if (/Could not find the function|create_product_with_details.*schema cache/i.test(result.error.message || "")) {
-      throw new Error("Apply database migration 202611300001_product_images.sql before adding products.");
+    if (/Could not find the function|create_product_with_branch_stock.*schema cache/i.test(result.error.message || "")) {
+      throw new Error("Apply database migration 202612050001_product_branch_stock_allocation.sql before adding products.");
     }
     throw result.error;
   }
@@ -1020,6 +1249,9 @@ export async function updateProductImage({ organizationId, productId, imagePath:
 }
 
 export async function adjustStock({ branchId, productId, quantityDelta, reorderLevel }) {
+  if (!Number.isSafeInteger(quantityDelta) || quantityDelta < 1 || quantityDelta > 2147483647) {
+    throw new Error("Manual stock adjustments can only add a positive whole number of units.");
+  }
   const result = await supabase.rpc("adjust_stock", {
     p_branch_id: branchId,
     p_product_id: productId,
@@ -1028,7 +1260,7 @@ export async function adjustStock({ branchId, productId, quantityDelta, reorderL
   });
   if (result.error) {
     if (/Could not find the function|adjust_stock.*schema cache/i.test(result.error.message || "")) {
-      throw new Error("Apply database migrations 202611170001_initial_schema.sql and 202611180001_inventory_foundations.sql before adjusting inventory.");
+      throw new Error("Apply database migration 202612070001_restock_only_stock_adjustments.sql before adjusting inventory.");
     }
     throw result.error;
   }
@@ -1117,20 +1349,33 @@ export async function updateOrganization({
   name,
   taxRate,
   currency,
+  storefrontEmail,
+  storefrontPhone,
   telebirrAccountName,
   telebirrAccountNumber,
   cbeBirrAccountName,
   cbeBirrAccountNumber,
 }) {
-  return unwrap(await supabase.from("organizations").update({
+  const updatedValues = {
     name,
     tax_rate: taxRate,
     currency,
+    storefront_email: storefrontEmail || null,
+    storefront_phone: storefrontPhone || null,
     telebirr_account_name: telebirrAccountName || null,
     telebirr_account_number: telebirrAccountNumber || null,
     cbe_birr_account_name: cbeBirrAccountName || null,
     cbe_birr_account_number: cbeBirrAccountNumber || null,
-  }).eq("id", organizationId).select("id").single());
+  };
+  const result = await supabase.from("organizations").update(updatedValues).eq("id", organizationId).select("id").single();
+  if (!isMissingStorefrontContactColumns(result.error)) return unwrap(result);
+  if (storefrontEmail?.trim() || storefrontPhone?.trim()) {
+    throw new Error("Apply database migration 202612070004_storefront_contact_details.sql before saving public storefront contact details.");
+  }
+  const fallbackValues = { ...updatedValues };
+  delete fallbackValues.storefront_email;
+  delete fallbackValues.storefront_phone;
+  return unwrap(await supabase.from("organizations").update(fallbackValues).eq("id", organizationId).select("id").single());
 }
 
 export async function inviteTeamMember({ fullName, email, password, role, branchId }) {
