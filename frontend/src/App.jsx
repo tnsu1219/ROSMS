@@ -2,9 +2,9 @@ import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, AlertTriangle, ArrowDownRight, ArrowUpRight, BarChart3, Ban, Bell, Boxes,
   Building2, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, CircleDollarSign,
-  ClipboardList, CreditCard, Download, Ellipsis, FileBarChart, Filter, House, ImagePlus, Info, LayoutDashboard,
+  ClipboardList, CreditCard, Download, Ellipsis, FileBarChart, Filter, House, ImagePlus, Info, Instagram, LayoutDashboard,
   LogOut, Mail, Menu, Minus, Package, Phone, Plus, Printer, Search, Settings, ShoppingBag,
-  RefreshCw, ShoppingCart, SlidersHorizontal, Tag, Trash2, TrendingUp, Truck, UserPlus,
+  Music2, RefreshCw, Send, ShoppingCart, SlidersHorizontal, Smartphone, Tag, Trash2, TrendingUp, Truck, UserPlus,
   MapPin, UserRound, Users, Wallet, X, ClipboardCheck,
 } from "lucide-react";
 import {
@@ -12,7 +12,7 @@ import {
   approveInventoryTransfer, createCustomerAccount, createCustomerOrder, createExpense, createInventoryTransfer,
   createManagedCustomer, createProduct, createSale, dispatchInventoryTransfer,
   deleteProductPermanently, deleteSalePermanently,
-  deleteManagedCustomer, inviteTeamMember, listCustomerSignupOrganizations,
+  deleteManagedCustomer, getCustomerOrderPaymentProofUrl, inviteTeamMember, listCustomerSignupOrganizations,
   loadAvailableTransferSerials, loadBranchProductSales, loadCustomerPortal, loadPublicCustomerStorefront, loadSalesRegister, loadWorkspace, receiveInventoryTransfer, rejectInventoryTransfer, removeTeamMember, reviewCustomerOrderPayment,
   submitCustomerOrderPaymentReference, updateCustomerOrderStatus, updateProductImage, voidSale,
   updateCustomerProfile, updateManagedCustomer, updateOrganization, updateTeamMember,
@@ -79,6 +79,9 @@ function withTimeout(promise, timeoutMs, timeoutMessage) {
 
 function customerPortalLoadErrorMessage(error) {
   const message = error?.message || "";
+  if (/permission denied for function (public\.)?get_customer_portal_profile/i.test(message)) {
+    return "The customer portal database function needs its signed-in access restored. Run database/migrations/202612090002_customer_portal_profile_execute_grant.sql in the Supabase SQL Editor, then sign in again.";
+  }
   if (/Could not find the function public\.get_customer_portal_profile|function public\.get_customer_portal_profile.*schema cache/i.test(message)) {
     return "Apply database migration 202611280002_customer_portal_profile.sql to the Supabase project configured in this app.";
   }
@@ -149,15 +152,78 @@ function MobileNavigation({ page, onNavigate, allowedPages }) {
   </nav>;
 }
 
-function Topbar({ page, onMenu, query, setQuery, profile, showSearch = true }) {
-  const { t } = useLanguage();
+function Topbar({ page, onMenu, query, setQuery, profile, orders = [], currency, onViewOrders, onRefreshNotifications, showSearch = true }) {
+  const { t, locale } = useLanguage();
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const notificationsRef = useRef(null);
   const initials = (profile?.full_name || profile?.email || "U").split(/[\s@]+/).filter(Boolean).slice(0, 2).map((part) => part[0]).join("").toUpperCase();
+  const pendingOrderNotifications = orders.filter((order) => order.status === "pending" || order.payment_status === "reference_submitted");
+  useEffect(() => {
+    if (!notificationsOpen) return undefined;
+    const closeOnOutsideClick = (event) => {
+      if (!notificationsRef.current?.contains(event.target)) setNotificationsOpen(false);
+    };
+    const closeOnEscape = (event) => {
+      if (event.key === "Escape") setNotificationsOpen(false);
+    };
+    document.addEventListener("mousedown", closeOnOutsideClick);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("mousedown", closeOnOutsideClick);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [notificationsOpen]);
   return <header className="topbar">
     <button className="icon-button menu-button" onClick={onMenu} aria-label={t("Open menu")}><Menu size={21} /></button>
     <div className="breadcrumb"><span>{t("Workspace")}</span><ChevronRight size={14} /><strong>{t(page)}</strong></div>
     {showSearch && <label className="global-search"><Search size={16} /><input placeholder={t("Search anything...")} value={query} onChange={(event) => setQuery(event.target.value)} /><kbd>⌘ K</kbd></label>}
     <LanguagePicker className="topbar-language" />
-    <div className="topbar-actions"><button className="icon-button notification-button" aria-label={t("Notifications")}><Bell size={19} /><i /></button><span className="topbar-divider" /><div className="topbar-user"><span className="avatar">{initials}</span><span>{profile?.full_name || profile?.email}</span></div></div>
+    <div className="topbar-actions">
+      {onViewOrders && <div className="topbar-notifications" ref={notificationsRef}>
+        <button
+          type="button"
+          className="icon-button notification-button"
+          aria-label={t("Notifications, {count} pending", { count: pendingOrderNotifications.length })}
+          aria-haspopup="dialog"
+          aria-expanded={notificationsOpen}
+          aria-controls="topbar-notifications-panel"
+          onClick={() => setNotificationsOpen((open) => !open)}
+        >
+          <Bell size={19} />
+          {pendingOrderNotifications.length > 0 && <span className="notification-count">{pendingOrderNotifications.length > 99 ? "99+" : pendingOrderNotifications.length}</span>}
+        </button>
+        {notificationsOpen && <section id="topbar-notifications-panel" className="topbar-notifications-panel" role="dialog" aria-label={t("Pending Notifications")}>
+          <div className="topbar-notifications-heading">
+            <strong><Bell size={15} />{t("Pending Notifications")}</strong>
+            <button type="button" aria-label={t("Refresh notifications")} title={t("Refresh notifications")} disabled={!onRefreshNotifications} onClick={onRefreshNotifications}><RefreshCw size={15} /></button>
+          </div>
+          {pendingOrderNotifications.length > 0
+            ? <div className="topbar-notification-list">
+              {pendingOrderNotifications.slice(0, 8).map((order) => {
+                const paymentReview = order.payment_status === "reference_submitted";
+                return <button type="button" className="topbar-notification-item" key={order.id} onClick={() => { setNotificationsOpen(false); onViewOrders(); }}>
+                  <span className={`topbar-notification-icon${paymentReview ? " payment-review" : ""}`}>{paymentReview ? <CreditCard size={16} /> : <ClipboardCheck size={16} />}</span>
+                  <span className="topbar-notification-copy">
+                    <strong>{t(paymentReview ? "Payment proof awaiting review" : "Online order awaiting confirmation")}</strong>
+                    <small>{order.customerName} · {order.id.slice(0, 8).toUpperCase()}</small>
+                    <small>{order.branchName} · {formatLocalDate(order.created_at, locale, true)} · {money(order.total, currency, locale)}</small>
+                    {order.payment_reference && <small>{t("Submitted reference")}: {order.payment_reference}</small>}
+                  </span>
+                  <ChevronRight size={15} />
+                </button>;
+              })}
+              {pendingOrderNotifications.length > 8 && <button type="button" className="topbar-notifications-view-all" onClick={() => { setNotificationsOpen(false); onViewOrders(); }}>{t("View all {count} pending orders", { count: pendingOrderNotifications.length.toLocaleString(locale) })}<ChevronRight size={14} /></button>}
+            </div>
+            : <div className="topbar-notifications-empty">
+              <span><Check size={21} /></span>
+              <strong>{t("All caught up!")}</strong>
+              <small>{t("No pending notifications")}</small>
+            </div>}
+        </section>}
+      </div>}
+      {onViewOrders && <span className="topbar-divider" />}
+      <div className="topbar-user"><span className="avatar">{initials}</span><span>{profile?.full_name || profile?.email}</span></div>
+    </div>
   </header>;
 }
 
@@ -254,7 +320,7 @@ function SalesChart({ sales, currency }) {
   </div>;
 }
 
-function Dashboard({ products, sales, recentSales, branches, summary, expenses, profile, onNavigate, onViewAllSales, onVoidSale, onDeleteSale, busy, currency, branchId, branchInventoryError }) {
+function Dashboard({ products, sales, recentSales, branches, summary, expenses, orders = [], profile, onNavigate, onViewAllSales, onViewOrders, onVoidSale, onDeleteSale, busy, currency, branchId, branchInventoryError }) {
   const { t, locale } = useLanguage();
   const revenue = Number(summary.revenue || 0);
   const grossProfit = Number(summary.gross_profit || 0);
@@ -265,11 +331,14 @@ function Dashboard({ products, sales, recentSales, branches, summary, expenses, 
     .filter((product) => product.category === "Phones")
     .reduce((sum, product) => sum + product.stock, 0);
   const lowStock = products.filter((product) => product.isLowStock ?? product.stock <= product.reorderLevel);
+  const recentCustomerOrders = orders.slice(0, 4);
+  const openCustomerOrderCount = orders.filter((order) => ["pending", "confirmed", "ready"].includes(order.status)).length;
+  const paymentReviewCount = orders.filter((order) => order.payment_status === "reference_submitted").length;
   const today = new Intl.DateTimeFormat(locale, { weekday: "long", month: "long", day: "numeric" }).format(new Date());
   const branchName = branches.find((branch) => branch.id === branchId)?.name;
   const formatMoney = (value) => new Intl.NumberFormat(locale, { style: "currency", currency }).format(value);
   return <div className="page-content">
-    <PageHeading eyebrow={today.toUpperCase()} title={t("Welcome, {name} 👋", { name: profile.full_name || t("Admin") })} description={branchId === "all" ? t("Here is how your mobile retail business is doing today.") : t("Branch dashboard for {branch}. Inventory, sales, and alerts are limited to this location.", { branch: branchName || t("Assigned branch") })} actions={<Button variant="outline" icon={CalendarDays}>{t("This month")} <ChevronDown size={14} /></Button>} />
+    <PageHeading eyebrow={today.toUpperCase()} title={t("Welcome, {name}", { name: profile.full_name || t("Admin") })} description={branchId === "all" ? t("Here is how your mobile retail business is doing today.") : t("Branch dashboard for {branch}. Inventory, sales, and alerts are limited to this location.", { branch: branchName || t("Assigned branch") })} actions={<Button variant="outline" icon={CalendarDays}>{t("This month")} <ChevronDown size={14} /></Button>} />
     <section className="metrics-grid">
       <MetricCard title={t("Sales this month")} value={Number(summary.sales_count || 0).toLocaleString(locale)} change={t("Live")} note={t("this month")} icon={ShoppingCart} tone="violet" />
       <MetricCard title={t("Revenue")} value={formatMoney(revenue)} change={t("Live")} note={t("this month")} icon={CircleDollarSign} tone="green" />
@@ -298,6 +367,38 @@ function Dashboard({ products, sales, recentSales, branches, summary, expenses, 
       </section>
       <section className="panel low-stock-panel"><div className="panel-heading"><div><h2>{t("Recent expenses")}</h2><p>{t("Latest store costs")}</p></div><span className="alert-count">{t("{count} records", { count: expenses.length })}</span></div>{expenses.slice(0, 4).map((expense) => <div className="stock-alert-row" key={expense.id}><span className="product-thumb blue"><Wallet size={16} /></span><span className="stock-product"><strong>{expense.customer}</strong><small>{formatLocalDate(expense.date, locale)}</small></span><span className="stock-level"><strong>{formatMoney(expense.amount)}</strong></span></div>)}{expenses.length === 0 && <p className="empty-note">{t("No expenses recorded this month.")}</p>}</section>
     </div>
+    {onViewOrders && <section className="panel dashboard-customer-orders-panel">
+      <div className="panel-heading">
+        <div><h2>{t("Recent customer orders")}</h2><p>{t("Online order requests from customers")}</p></div>
+        <div className="dashboard-customer-order-counts">
+          <span className="alert-count">{t("{count} open", { count: openCustomerOrderCount.toLocaleString(locale) })}</span>
+          {paymentReviewCount > 0 && <span className="dashboard-payment-review-count">{paymentReviewCount.toLocaleString(locale)} {t("payments to review")}</span>}
+        </div>
+      </div>
+      {recentCustomerOrders.length > 0
+        ? <div className="dashboard-customer-order-list">{recentCustomerOrders.map((order) => {
+          const paymentMethod = ({ cash: "Cash", card: "Card", mobile: "Mobile money", telebirr: "Telebirr", cbe: "CBE Birr" })[order.payment_method] || "Payment method";
+          return <article className="dashboard-customer-order-row" key={order.id}>
+            <div className="dashboard-customer-order-overview">
+            <div className="dashboard-customer-order-copy">
+              <strong>{order.customerName} · {order.id.slice(0, 8).toUpperCase()}</strong>
+              <small>{order.branchName} · {formatLocalDate(order.created_at, locale, true)} · {t("{count} items", { count: (order.items?.length || 0).toLocaleString(locale) })}</small>
+              <small>{t("Customer payment preference")}: {t(paymentMethod)}</small>
+              <CustomerOrderPaymentStatus status={order.payment_status} />
+            </div>
+            <span className="dashboard-customer-order-side">
+              <strong>{formatMoney(order.total)}</strong>
+              <span className={`status-pill ${order.status === "completed" ? "completed" : order.status === "cancelled" ? "voided" : "pending"}`}><i />{t(order.status)}</span>
+            </span>
+            </div>
+            {order.payment_reference && <p className="dashboard-customer-order-reference"><span>{t("Submitted reference")}:</span> <code>{order.payment_reference}</code></p>}
+            {order.payment_proof_path && <CustomerPaymentProof path={order.payment_proof_path} compact />}
+            <button type="button" className="text-button dashboard-customer-order-review" onClick={onViewOrders}>{t("Review order")} <ChevronRight size={15} /></button>
+          </article>;
+        })}</div>
+        : <p className="empty-note">{t("Online requests submitted by customer accounts will appear here.")}</p>}
+      {onViewOrders && <button type="button" className="text-button dashboard-customer-orders-link" onClick={onViewOrders}>{orders.length > 0 ? t("View all customer orders") : t("Open order management")} <ChevronRight size={15} /></button>}
+    </section>}
   </div>;
 }
 
@@ -514,6 +615,98 @@ function ProductTile({ product, onSellOne, currency, disabled }) {
   return <article className="pos-product"><ProductArtwork product={product} variant="pos" /><span className="pos-product-info"><strong>{product.name}</strong><small>{details || t(product.category)} · {t("{count} in stock", { count: product.stock.toLocaleString(locale) })}</small><b>{money(product.price, currency, locale)}</b></span><button type="button" className="pos-sell-button" onClick={() => onSellOne(product)} disabled={disabled}>{t("Sell one")}</button></article>;
 }
 
+function CustomerOrderProgress({ status }) {
+  const { t } = useLanguage();
+  const steps = [
+    { id: "pending", label: "Request sent" },
+    { id: "confirmed", label: "Confirmed" },
+    { id: "ready", label: "Ready for pickup" },
+    { id: "completed", label: "Completed" },
+  ];
+  if (status === "cancelled") {
+    return <p className="customer-order-cancelled"><Ban size={15} />{t("This order was cancelled.")}</p>;
+  }
+  const currentStep = steps.findIndex((step) => step.id === status);
+  if (currentStep < 0) return null;
+  return <ol className="customer-order-progress" aria-label={t("Order progress")}>
+    {steps.map((step, index) => <li
+      key={step.id}
+      className={index < currentStep ? "complete" : index === currentStep ? "current" : ""}
+      aria-current={index === currentStep ? "step" : undefined}
+    >
+      <span className="customer-order-progress-dot">{index < currentStep ? <Check size={11} /> : index + 1}</span>
+      <small>{t(step.label)}</small>
+    </li>)}
+  </ol>;
+}
+
+function CustomerOrderPaymentStatus({ status }) {
+  const { t } = useLanguage();
+  const labels = {
+    awaiting_collection: "Payment due at collection",
+    awaiting_reference: "Waiting for payment reference",
+    reference_submitted: "Payment reference submitted; awaiting branch review",
+    verified: "Transfer verified",
+    rejected: "Payment reference rejected",
+    paid: "Paid",
+    refund_required: "Refund must be arranged manually",
+  };
+  const isComplete = status === "verified" || status === "paid";
+  const needsAttention = status === "rejected" || status === "refund_required";
+  const Icon = isComplete ? Check : needsAttention ? AlertTriangle : CreditCard;
+  return <p className={`customer-order-payment-status${isComplete ? " is-complete" : needsAttention ? " needs-attention" : ""}`}>
+    <Icon size={14} /><span><strong>{t("Payment status")}:</strong> {t(labels[status] || "Payment status")}</span>
+  </p>;
+}
+
+function CustomerPaymentProof({ path, compact = false }) {
+  const { t } = useLanguage();
+  const [url, setUrl] = useState("");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    setUrl("");
+    setError("");
+    setLoading(true);
+    getCustomerOrderPaymentProofUrl(path)
+      .then((signedUrl) => {
+        if (active) setUrl(signedUrl);
+      })
+      .catch((proofError) => {
+        if (active) setError(proofError.message || t("Unable to load payment screenshot."));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [path, attempt, t]);
+
+  return <div className={`customer-payment-proof${compact ? " customer-payment-proof-compact" : ""}`}>
+    {loading && <p aria-live="polite">{t("Loading payment screenshot...")}</p>}
+    {error && <div className="customer-payment-proof-error" role="alert">
+      <strong>{t("Unable to load payment screenshot.")}</strong>
+      <small>{error}</small>
+      <button type="button" onClick={() => setAttempt((current) => current + 1)}>{t("Retry")}</button>
+    </div>}
+    {url && <a className="customer-payment-proof-link" href={url} target="_blank" rel="noreferrer">
+      <img
+        src={url}
+        alt={t("Payment screenshot")}
+        onError={() => {
+          setUrl("");
+          setError(t("Payment screenshot preview could not be loaded. Refresh the link and retry."));
+        }}
+      />
+      <span>{t("View payment screenshot")}</span>
+    </a>}
+  </div>;
+}
+
 function CustomerPortal({
   portal,
   busy,
@@ -528,6 +721,7 @@ function CustomerPortal({
   const { t, locale } = useLanguage();
   const [tab, setTab] = useState("Home");
   const [orderHistoryTab, setOrderHistoryTab] = useState("Orders");
+  const [orderConfirmationId, setOrderConfirmationId] = useState("");
   const [isOrderSheetOpen, setIsOrderSheetOpen] = useState(false);
   const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false);
   const [detailsProduct, setDetailsProduct] = useState(null);
@@ -543,13 +737,13 @@ function CustomerPortal({
   const [note, setNote] = useState("");
   const [paymentMethod, setPaymentMethod] = useState("cash");
   const [paymentReferences, setPaymentReferences] = useState({});
+  const [paymentProofFiles, setPaymentProofFiles] = useState({});
   const [profile, setProfile] = useState({
     name: portal.customer.name || "",
     phone: portal.customer.phone || "",
     address: portal.customer.address || "",
   });
   const moneyText = (value) => money(value, portal.organization.currency, locale);
-  const storefrontPhoneLink = (portal.organization.storefront_phone || "").replace(/[^\d+]/g, "");
   const selectTab = (nextTab) => {
     setTab(nextTab);
     setIsOrderSheetOpen(false);
@@ -665,8 +859,10 @@ function CustomerPortal({
   };
   const placeOrder = async (event) => {
     event.preventDefault();
-    const success = await onPlaceOrder({ branchId, items: cart, note, paymentMethod });
-    if (success) {
+    setOrderConfirmationId("");
+    const result = await onPlaceOrder({ branchId, items: cart, note, paymentMethod });
+    if (result) {
+      setOrderConfirmationId(typeof result === "string" ? result : "");
       setCart([]);
       setNote("");
       setIsOrderSheetOpen(false);
@@ -682,9 +878,15 @@ function CustomerPortal({
     const success = await onSubmitPaymentReference({
       orderId,
       reference: paymentReferences[orderId] || "",
+      proofFile: paymentProofFiles[orderId],
     });
     if (success) {
       setPaymentReferences((references) => ({ ...references, [orderId]: "" }));
+      setPaymentProofFiles((proofFiles) => {
+        const nextProofFiles = { ...proofFiles };
+        delete nextProofFiles[orderId];
+        return nextProofFiles;
+      });
     }
   };
   const selectedPaymentAccount = paymentMethod === "telebirr"
@@ -717,8 +919,30 @@ function CustomerPortal({
     .sort((left, right) => left.name.localeCompare(right.name));
   const storeStockCount = portal.products.reduce((total, product) => total
     + product.branchStocks.reduce((branchTotal, branch) => branchTotal + Number(branch.quantity || 0), 0), 0);
+  const companyName = "Degu Smart Phone Distributor Center";
+  const contactPhone = "0931060870";
+  const contactEmail = "tnsae54@gmail.com";
+  const organizationName = portal.organization.name?.trim();
+  const storeName = organizationName && organizationName !== "My organization"
+    ? organizationName
+    : companyName;
+  const productMetric = portal.products.length
+    ? portal.products.length.toLocaleString(locale)
+    : "15+";
+  const branchMetric = portal.branches.length
+    ? portal.branches.length.toLocaleString(locale)
+    : "5";
+  const stockMetric = storeStockCount
+    ? storeStockCount.toLocaleString(locale)
+    : "108+";
+  const socialChannels = [
+    { name: "Telegram", icon: Send, tone: "telegram", href: "https://t.me/Tnsu19", username: "@Tnsu19" },
+    { name: "Instagram", icon: Instagram, tone: "instagram" },
+    { name: "X / Twitter", icon: X, tone: "x" },
+    { name: "TikTok", icon: Music2, tone: "tiktok" },
+  ];
   const featuredProducts = [...portal.products]
-    .sort((left, right) => Number(right.stock > 0) - Number(left.stock > 0) || left.name.localeCompare(right.name))
+    .sort((left, right) => Number(stockFor(right) > 0) - Number(stockFor(left) > 0) || left.name.localeCompare(right.name))
     .slice(0, 4);
   const activeCustomerOrderCount = portal.orders.filter((order) => ["pending", "confirmed", "ready"].includes(order.status)).length;
   const latestCustomerOrder = [...portal.orders]
@@ -758,8 +982,8 @@ function CustomerPortal({
   return <div className="customer-portal">
     <div className="customer-portal-main">
     <header className="customer-portal-header">
-      <div className="customer-storefront-brand"><Logo small /><div><strong>{portal.organization.name}</strong><span>{t("Phones & accessories")}</span></div></div>
-      <div className="customer-mobile-brand"><Logo small /><div className="customer-portal-store"><strong>{portal.organization.name}</strong><span>{t("Online store")}</span></div></div>
+      <div className="customer-storefront-brand"><Logo small /><div><strong>{storeName}</strong><span>{t("Phones & accessories")}</span></div></div>
+      <div className="customer-mobile-brand"><Logo small /><div className="customer-portal-store"><strong>{storeName}</strong><span>{t("Online store")}</span></div></div>
       <nav className="customer-store-nav" aria-label={t("Store navigation")}>
         {desktopTabs.map(({ id, icon: Icon }) => <button key={id} type="button" className={tab === id ? "selected" : ""} aria-current={tab === id ? "page" : undefined} onClick={() => selectTab(id)}>
           <Icon size={16} /><span>{t(id)}</span>{id === "Shop" && cartItemCount > 0 && <i>{cartItemCount.toLocaleString(locale)}</i>}
@@ -801,10 +1025,19 @@ function CustomerPortal({
           <div className="customer-home-orders-card">
             <div className="customer-home-orders-count"><span><ClipboardList size={19} /></span><div><small>{t("Orders in progress")}</small><strong>{activeCustomerOrderCount.toLocaleString(locale)}</strong><p>{t("Follow updates from your pickup branch.")}</p></div></div>
             {latestCustomerOrder
-              ? <button type="button" className="customer-home-latest-order" onClick={() => selectTab("Orders")}>
-                <span className="customer-home-latest-copy"><small>{t("LATEST ORDER")} · {formatLocalDate(latestCustomerOrder.created_at, locale, true)}</small><strong>{t("Order request")} · {latestCustomerOrder.id.slice(0, 8).toUpperCase()}</strong><span>{branchName(latestCustomerOrder.branch_id)} · {moneyText(latestCustomerOrder.total)}</span></span>
-                <span className={`status-pill ${latestCustomerOrder.status === "completed" ? "completed" : latestCustomerOrder.status === "cancelled" ? "voided" : "pending"}`}><i />{t(latestCustomerOrder.status)}</span><ArrowUpRight size={16} />
-              </button>
+              ? <div className="customer-home-latest-order-wrap">
+                <button type="button" className="customer-home-latest-order" onClick={() => selectTab("Orders")}>
+                  <span className="customer-home-latest-copy"><small>{t("LATEST ORDER")} · {formatLocalDate(latestCustomerOrder.created_at, locale, true)}</small><strong>{t("Order request")} · {latestCustomerOrder.id.slice(0, 8).toUpperCase()}</strong><span>{branchName(latestCustomerOrder.branch_id)} · {moneyText(latestCustomerOrder.total)}</span></span>
+                  <span className={`status-pill ${latestCustomerOrder.status === "completed" ? "completed" : latestCustomerOrder.status === "cancelled" ? "voided" : "pending"}`}><i />{t(latestCustomerOrder.status)}</span><ArrowUpRight size={16} />
+                </button>
+                <div className="customer-home-latest-order-progress">
+                  <CustomerOrderProgress status={latestCustomerOrder.status} />
+                  {latestCustomerOrder.payment_method && <p className="user-invite-note">{t("Payment method")}: {t(({ cash: "Cash", card: "Card", mobile: "Mobile money", telebirr: "Telebirr", cbe: "CBE Birr" })[latestCustomerOrder.payment_method] || latestCustomerOrder.payment_method)}</p>}
+                  <CustomerOrderPaymentStatus status={latestCustomerOrder.payment_status} />
+                  {latestCustomerOrder.payment_reference && <p className="dashboard-customer-order-reference"><span>{t("Submitted reference")}:</span> <code>{latestCustomerOrder.payment_reference}</code></p>}
+                  {latestCustomerOrder.payment_proof_path && <CustomerPaymentProof path={latestCustomerOrder.payment_proof_path} compact />}
+                </div>
+              </div>
               : <div className="customer-home-no-orders"><div><strong>{t("No orders yet")}</strong><span>{t("Your latest order updates will appear here.")}</span></div><Button variant="outline" icon={ShoppingBag} onClick={() => selectTab("Shop")}>{t("Start shopping")}</Button></div>}
           </div>
         </section>
@@ -824,11 +1057,14 @@ function CustomerPortal({
           </button>)}</div>
           : <div className="customer-catalog-empty"><span><Package size={25} /></span><strong>{t(portal.branches.length ? "This store hasn't added products to its online catalog yet." : "This store has no active pickup branches yet.")}</strong><p>{t(portal.branches.length ? "Please check back soon or contact the store for help." : "The store has no active pickup branches. Please contact the store to ask when ordering will be available.")}</p><button type="button" onClick={onRefresh} disabled={busy}><RefreshCw size={14} />{t("Refresh products")}</button></div>}
         {featuredProducts.length > 0 && <section className="customer-home-products">
-          <div className="customer-home-section-heading"><div><span className="eyebrow">{t("FROM OUR CATALOG")}</span><h2>{t("Phones & accessories")}</h2></div><button type="button" className="customer-home-text-link" onClick={() => selectTab("Shop")}>{t("Shop all")} <ChevronRight size={16} /></button></div>
-          <div className="customer-home-product-grid">{featuredProducts.map((product) => <article className="customer-home-product" key={product.id}>
-            <div className={`customer-home-product-image ${product.color}`}><ProductArtwork product={product} variant="catalog" /><span className={`customer-home-stock-badge${product.stock < 1 ? " sold-out" : ""}`}>{product.stock > 0 ? t("In stock") : t("Sold out")}</span></div>
-            <div className="customer-home-product-copy"><small>{t(product.category)}</small><h3>{product.name}</h3><strong>{moneyText(product.price)}</strong><button type="button" onClick={() => setDetailsProduct(product)}>{t("View product details")} <ChevronRight size={14} /></button></div>
-          </article>)}</div>
+          <div className="customer-home-section-heading"><div><span className="eyebrow">{t("FROM OUR CATALOG")}</span><h2>{t("Phones & accessories")}</h2>{branchId && <small className="customer-home-stock-location"><MapPin size={12} />{t("Pickup at")} {branchName(branchId)}</small>}</div><button type="button" className="customer-home-text-link" onClick={() => selectTab("Shop")}>{t("Shop all")} <ChevronRight size={16} /></button></div>
+          <div className="customer-home-product-grid">{featuredProducts.map((product) => {
+            const availableStock = stockFor(product);
+            return <article className="customer-home-product" key={product.id}>
+              <div className={`customer-home-product-image ${product.color}`}><ProductArtwork product={product} variant="catalog" /><span className={`customer-home-stock-badge${availableStock < 1 ? " sold-out" : ""}`}>{availableStock > 0 ? t("{count} available", { count: availableStock.toLocaleString(locale) }) : product.stock > 0 ? t("No stock at this branch") : t("Sold out")}</span></div>
+              <div className="customer-home-product-copy"><small>{t(product.category)}</small><h3>{product.name}</h3><strong>{moneyText(product.price)}</strong><button type="button" onClick={() => setDetailsProduct(product)}>{t("View product details")} <ChevronRight size={14} /></button></div>
+            </article>;
+          })}</div>
         </section>}
         <div className="customer-home-service-row">
           <article><Boxes size={19} /><div><strong>{t("Branch-by-branch availability")}</strong><span>{t("Check current stock before choosing a pickup location.")}</span></div></article>
@@ -838,21 +1074,54 @@ function CustomerPortal({
       </section>}
 
       {tab === "About us" && <section className="customer-info-page">
-        <div className="customer-info-hero"><span className="eyebrow">{t("ABOUT THE STORE")}</span><h1>{t("About {store}", { store: portal.organization.name })}</h1><p>{t("Shop the phones and accessories listed by {store}. Browse product details, check stock across active branches, and send an order request for pickup.", { store: portal.organization.name })}</p></div>
-        <div className="customer-home-metrics">
-          <article><span><Package size={17} /></span><div><strong>{portal.products.length.toLocaleString(locale)}</strong><small>{t("Products in catalog")}</small></div></article>
-          <article><span><Boxes size={17} /></span><div><strong>{portal.branches.length.toLocaleString(locale)}</strong><small>{t("Pickup branches")}</small></div></article>
-          <article><span><Check size={17} /></span><div><strong>{storeStockCount.toLocaleString(locale)}</strong><small>{t("Units available across branches")}</small></div></article>
+        <div className="customer-info-hero customer-about-hero"><span className="eyebrow">{t("ABOUT DEGU SMART PHONE DISTRIBUTOR CENTER")}</span><h1>{t("About Degu Smart Phone Distributor Center")}</h1><p>{t("Your trusted distributor for genuine smartphones and quality mobile accessories across 5 connected branches in Addis Ababa—including Main Branch, Ayat, Bole, and Jemo. Browse by brand and model, view transparent ETB prices, check live stock at every branch, and place your online order for fast pickup.")}</p></div>
+        <div className="customer-about-metrics">
+          <article><span><Package size={18} /></span><div><strong>{productMetric}</strong><small>{t("Total Products in Catalog")}</small><p>{t("Smartphones & genuine accessories")}</p></div></article>
+          <article><span><MapPin size={18} /></span><div><strong>{branchMetric}</strong><small>{t("Active Branches")}</small><p>{t("Main Branch, Ayat, Bole, Jemo & more")}</p></div></article>
+          <article><span><Boxes size={18} /></span><div><strong>{stockMetric}</strong><small>{t("Total Units Available Across Branches")}</small><p>{t("Live inventory synced in real time")}</p></div></article>
         </div>
-        <section className="customer-info-card"><span><ShoppingBag size={20} /></span><div><h2>{t("A clear way to shop")}</h2><p>{t("Every product and stock balance shown here comes from the store catalog. Availability can vary by branch, so choose a pickup location and review your order before sending the request.")}</p><Button icon={ShoppingBag} onClick={() => selectTab("Shop")}>{t("Browse the catalog")}</Button></div></section>
+        <section className="customer-about-cta"><div><span className="eyebrow">{t("A CLEAR WAY TO SHOP")}</span><h2>{t("Transparent Prices, Live 5-Branch Stock & Easy Online Ordering")}</h2><p>{t("Every smartphone and accessory listed in our catalog is synced in real time with our 5-branch inventory and sales system. Filter easily by brand and model (Apple iPhone, Samsung Galaxy, TECNO Spark, and genuine accessories), see exact upfront prices in ETB, check live unit availability per branch, and submit an online order request for your chosen pickup branch.")}</p><small>{t("Pickup stock is confirmed by the branch before an order is reserved.")}</small><div className="customer-about-actions"><Button icon={ShoppingBag} onClick={() => selectTab("Shop")}>{t("Browse the Catalog")}</Button><Button variant="outline" icon={MapPin} onClick={() => selectTab("Contact")}>{t("Contact a Branch")}</Button></div></div></section>
+        <div className="customer-about-features">
+          <article><span><Smartphone size={19} /></span><div><h3>{t("All Top Brands & Models")}</h3><p>{t("Genuine Apple, Samsung, TECNO smartphones and certified accessories with clear specifications and upfront ETB pricing.")}</p></div></article>
+          <article><span><Boxes size={19} /></span><div><h3>{t("Real-Time 5-Branch Stock")}</h3><p>{t("Live unit counts across Main Branch, Ayat, Bole, Jemo, and partner locations so you always know where your model is in stock.")}</p></div></article>
+          <article><span><Truck size={19} /></span><div><h3>{t("Fast Online Order & Pickup")}</h3><p>{t("Select your brand, model, and preferred pickup branch online, then wait for branch confirmation before visiting.")}</p></div></article>
+        </div>
       </section>}
 
-      {tab === "Contact" && <section className="customer-info-page">
-        <div className="customer-info-hero"><span className="eyebrow">{t("STORE LOCATIONS & SUPPORT")}</span><h1>{t("Contact {store}", { store: portal.organization.name })}</h1><p>{t("Find an active pickup branch or review your order updates from your customer account.")}</p></div>
-        <section className="customer-contact-methods" aria-label={t("Public contact details")}>
-          {portal.organization.storefront_email && <a className="customer-contact-method" href={`mailto:${portal.organization.storefront_email}`}><span><Mail size={18} /></span><div><small>{t("EMAIL THE STORE")}</small><strong>{portal.organization.storefront_email}</strong></div><ChevronRight size={17} /></a>}
-          {portal.organization.storefront_phone && <a className="customer-contact-method" href={`tel:${storefrontPhoneLink}`}><span><Phone size={18} /></span><div><small>{t("CALL THE STORE")}</small><strong>{portal.organization.storefront_phone}</strong></div><ChevronRight size={17} /></a>}
-          {!portal.organization.storefront_email && !portal.organization.storefront_phone && <p>{t("The store has not published an email or phone contact yet.")}</p>}
+      {tab === "Contact" && <section className="customer-info-page customer-contact-page">
+        <section className="customer-contact-hero">
+          <div className="customer-contact-hero-copy">
+            <span className="eyebrow">{t("CONTACT DEGU SMART PHONE DISTRIBUTOR CENTER")}</span>
+            <h1>{t("We're here to help.")}</h1>
+            <p>{t("Questions about a phone, accessories, or pickup? Call or email our team and we'll be happy to help.")}</p>
+            <div className="customer-contact-hero-actions">
+              <a className="customer-contact-primary" href="tel:+251931060870"><Phone size={17} /><span>{t("Call us")}<strong>{contactPhone}</strong></span></a>
+              <a className="customer-contact-secondary" href={`mailto:${contactEmail}`}><Mail size={17} /><span>{t("Email us")}<strong>{contactEmail}</strong></span></a>
+            </div>
+          </div>
+          <div className="customer-contact-art" aria-hidden="true">
+            <div className="customer-contact-art-orbit" />
+            <span className="customer-contact-art-phone"><Phone size={30} /></span>
+            <span className="customer-contact-art-mail"><Mail size={19} /></span>
+            <span className="customer-contact-art-send"><Send size={18} /></span>
+            <div className="customer-contact-art-caption"><strong>{t("Degu customer care")}</strong><small>{t("Here when you need us")}</small></div>
+          </div>
+        </section>
+        <section className="customer-social-section">
+          <div className="customer-home-section-heading"><div><span className="eyebrow">{t("STAY CONNECTED")}</span><h2>{t("Follow Degu")}</h2></div><span className="customer-contact-count">{t("Telegram: @Tnsu19")}</span></div>
+          <div className="customer-social-grid">
+            {socialChannels.map(({ name, icon: Icon, tone, href, username }) => {
+              const cardContent = <>
+                <span className="customer-social-icon"><Icon size={19} /></span>
+                <div><strong>{name}</strong><small>{username || t("Official profile coming soon")}</small></div>
+                <span className="customer-social-status">{href ? t("Open chat") : t("Coming soon")}</span>
+              </>;
+              const className = `customer-social-card tone-${tone}${href ? " customer-social-card-link" : ""}`;
+              return href
+                ? <a className={className} key={name} href={href} target="_blank" rel="noopener noreferrer">{cardContent}</a>
+                : <article className={className} key={name}>{cardContent}</article>;
+            })}
+          </div>
         </section>
         <section className="customer-contact-section"><div className="customer-home-section-heading"><div><span className="eyebrow">{t("PICKUP LOCATIONS")}</span><h2>{t("Our branches")}</h2></div><span className="customer-contact-count">{portal.branches.length.toLocaleString(locale)} {t("locations")}</span></div>
           {portal.branches.length > 0 ? <div className="customer-contact-grid">{portal.branches.map((branch) => <article className="customer-contact-card" key={branch.id}><span className="customer-contact-icon"><MapPin size={19} /></span><div><h3>{branch.name}</h3><p>{branch.address || t("Address not provided")}</p>{branch.address && <a href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(branch.address)}`} target="_blank" rel="noreferrer">{t("Get directions")} <ChevronRight size={14} /></a>}</div></article>)}</div>
@@ -959,7 +1228,7 @@ function CustomerPortal({
             <div className="customer-order-summary"><div><span>{t("Subtotal")}</span><strong>{moneyText(cartSubtotal)}</strong></div><div><span>{t("Estimated tax")}</span><strong>{moneyText(cartTax)}</strong></div><div className="customer-order-grand-total"><span>{t("Estimated total")}</span><strong>{moneyText(cartTotal)}</strong></div><small>{t("Final total is confirmed by the branch when your order is reviewed.")}</small></div>
             <label className="form-field payment-select"><span>{t("Payment method")}</span><select value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)}><option value="cash">{t("Cash")}</option><option value="card">{t("Card")}</option><option value="mobile">{t("Mobile money")}</option><option value="telebirr" disabled={!portal.organization.telebirr_account_number}>{t("Telebirr")}</option><option value="cbe" disabled={!portal.organization.cbe_birr_account_number}>{t("CBE Birr")}</option></select></label>
             {paymentMethod === "telebirr" || paymentMethod === "cbe"
-              ? <p className="user-invite-note">{t("This is a manual transfer. Wait for branch confirmation, transfer to the store account, then submit the transaction reference. Staff verify payments manually.")}</p>
+              ? <p className="user-invite-note">{t("This is a manual transfer. Wait for branch confirmation, transfer to the store account, then submit the transaction reference and payment screenshot. Staff verify payments manually.")}</p>
               : <p className="user-invite-note">{t("This is an order request, not a payment. The branch must confirm availability before it is final. Stock is not reserved until confirmed.")}</p>}
             {(paymentMethod === "telebirr" || paymentMethod === "cbe") && !selectedPaymentAccount && <p className="form-error" role="alert">{t("This payment method is not configured by the store yet.")}</p>}
             <Button type="submit" disabled={busy || !branchId || ((paymentMethod === "telebirr" || paymentMethod === "cbe") && !selectedPaymentAccount)}>{busy ? t("Sending request...") : t("Send order request")}</Button>
@@ -980,17 +1249,23 @@ function CustomerPortal({
       </div>}
 
       {tab === "Orders" && <section className="customer-history-page">
+        {orderConfirmationId && <div className="customer-order-confirmation" role="status">
+          <span><Check size={17} /></span>
+          <div><strong>{t("Order request submitted")}</strong><small>{t("Your request was sent to the branch. Keep this ID for reference.")}</small></div>
+          <code>{orderConfirmationId.slice(0, 8).toUpperCase()}</code>
+        </div>}
         <div className="customer-order-switch" role="tablist" aria-label={t("Order history")}>
           {["Orders", "Purchases"].map((item) => <button key={item} type="button" role="tab" aria-selected={orderHistoryTab === item} className={orderHistoryTab === item ? "selected" : ""} onClick={() => setOrderHistoryTab(item)}>{t(item)}{item === "Orders" && portal.orders.length > 0 && <span>{portal.orders.length.toLocaleString(locale)}</span>}</button>)}
         </div>
         {orderHistoryTab === "Orders" && <section className="customer-order-list">
         {portal.orders.map((order) => <article className="panel customer-order-card" key={order.id}>
           <div className="panel-heading"><div><h2>{t("Order request")} · {order.id.slice(0, 8).toUpperCase()}</h2><p>{branchName(order.branch_id)} · {formatLocalDate(order.created_at, locale, true)}</p></div><span className={`status-pill ${order.status === "completed" ? "completed" : order.status === "cancelled" ? "voided" : "pending"}`}><i />{t(order.status)}</span></div>
+          <CustomerOrderProgress status={order.status} />
           {order.items.map((item, index) => <div className="stock-alert-row" key={`${order.id}-${index}`}><span className="stock-product"><strong>{item.product_name}</strong><small>{item.quantity} × {moneyText(Number(item.unit_price))}</small></span><span className="stock-level"><strong>{moneyText(Number(item.line_total))}</strong></span></div>)}
           <div className="customer-order-total"><span>{t("Estimated total")}</span><strong>{moneyText(order.total)}</strong></div>
           {order.note && <p className="user-invite-note">{t("Your note")}: {order.note}</p>}
           {order.payment_method && <p className="user-invite-note">{t("Payment method")}: {t(({ cash: "Cash", card: "Card", mobile: "Mobile money", telebirr: "Telebirr", cbe: "CBE Birr" })[order.payment_method] || order.payment_method)}</p>}
-          <p className="user-invite-note">{t(({ awaiting_collection: "Payment due at collection", awaiting_reference: "Waiting for payment reference", reference_submitted: "Payment reference submitted; awaiting branch review", verified: "Transfer verified", rejected: "Payment reference rejected", paid: "Paid", refund_required: "Contact the store to arrange a refund" })[order.payment_status] || "Payment status")}</p>
+          <CustomerOrderPaymentStatus status={order.payment_status} />
           {(order.payment_method === "telebirr" || order.payment_method === "cbe") && order.status === "pending" && <p className="user-invite-note">{t("Wait for the branch to confirm availability before transferring money.")}</p>}
           {(order.payment_method === "telebirr" || order.payment_method === "cbe") && ["confirmed", "ready"].includes(order.status) && ["awaiting_reference", "rejected"].includes(order.payment_status) && <div className="payment-instructions">
             <h3>{t("Manual transfer instructions")}</h3>
@@ -1000,14 +1275,31 @@ function CustomerPortal({
               : <p>{t("CBE Birr")}: {portal.organization.cbe_birr_account_name || t("Store account")} · <strong>{portal.organization.cbe_birr_account_number}</strong></p>}
             <form onSubmit={(event) => submitPaymentReference(event, order.id)}>
               <label className="form-field"><span>{t("Transaction reference")}</span><input value={paymentReferences[order.id] || ""} onChange={(event) => setPaymentReferences((references) => ({ ...references, [order.id]: event.target.value }))} minLength={4} maxLength={120} required /></label>
+              <label className="form-field"><span>{t("Payment screenshot")}</span><input type="file" accept="image/jpeg,image/png,image/webp" required onChange={(event) => setPaymentProofFiles((proofFiles) => ({ ...proofFiles, [order.id]: event.target.files?.[0] || null }))} />{paymentProofFiles[order.id] && <small>{paymentProofFiles[order.id].name}</small>}</label>
               <Button type="submit" disabled={busy}>{busy ? t("Submitting...") : t("Submit payment reference")}</Button>
             </form>
           </div>}
           {order.payment_reference && <p className="user-invite-note">{t("Submitted reference")}: {order.payment_reference}</p>}
+          {order.payment_proof_path && <CustomerPaymentProof path={order.payment_proof_path} />}
           {order.sales_id && <p className="user-invite-note">{t("Completed purchase")}: {order.sales_id.slice(0, 8).toUpperCase()}</p>}
         </article>)}
-        {!portal.orders.length && <section className="panel"><p className="empty-note">{t("You have no order requests yet.")}</p></section>}
-        <Button variant="outline" onClick={onRefresh}>{t("Refresh orders")}</Button>
+        {!portal.orders.length && <section className="panel customer-order-empty">
+          <div className="customer-order-empty-heading">
+            <span><ClipboardList size={22} /></span>
+            <div><h2>{t("You have no order requests yet.")}</h2><p>{t("Your order requests and branch updates will appear here. Browse the catalog to get started.")}</p></div>
+          </div>
+          <div className="customer-order-empty-process">
+            <h3>{t("How online ordering works")}</h3>
+            <ol>
+              <li><span>1</span><p>{t("Choose a pickup branch and add products to your order.")}</p></li>
+              <li><span>2</span><p>{t("Send your request. The branch confirms stock and the final total.")}</p></li>
+              <li><span>3</span><p>{t("Pay after confirmation, then collect when the order is ready.")}</p></li>
+            </ol>
+          </div>
+          <p className="customer-order-empty-payment"><Info size={15} />{t("For Telebirr or CBE Birr, transfer only after confirmation and submit your transaction reference and screenshot for staff review.")}</p>
+          <Button icon={ShoppingBag} onClick={() => selectTab("Shop")}>{t("Shop products")}</Button>
+        </section>}
+        {portal.orders.length > 0 && <button type="button" className="customer-order-refresh" onClick={onRefresh} disabled={busy}><RefreshCw size={14} />{t("Refresh orders")}</button>}
         </section>}
 
       {orderHistoryTab === "Purchases" && <section className="customer-order-list">
@@ -1029,9 +1321,9 @@ function CustomerPortal({
       </form>}
     </main>
     <footer className="customer-store-footer">
-      <span>© {new Date().getFullYear()} {portal.organization.name} · {t("Online store")}</span>
+      <span>© 2026 {companyName}. {t("All rights reserved.")}</span>
       <nav aria-label={t("Store footer navigation")}>
-        {["Shop", "Inventory", "About us", "Contact", "Orders"].map((id) => <button key={id} type="button" onClick={() => selectTab(id)}>{t(id)}</button>)}
+        {["Shop", "Inventory", "About us", "Contact", "Orders"].map((id) => <button key={id} type="button" className={tab === id ? "selected" : ""} aria-current={tab === id ? "page" : undefined} onClick={() => selectTab(id)}>{t(id)}</button>)}
       </nav>
     </footer>
     {detailsProduct && <div className="modal-backdrop customer-product-details-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setDetailsProduct(null); }}>
@@ -1074,7 +1366,7 @@ function CustomerPortal({
   </div>;
 }
 
-function OrdersPage({ orders, currency, onUpdate, onReviewPayment, busy }) {
+function OrdersPage({ orders, currency, onUpdate, onReviewPayment, onRefresh, isAdmin, busy }) {
   const { t, locale } = useLanguage();
   const [paymentMethod, setPaymentMethod] = useState("cash");
   const nextStatus = {
@@ -1084,16 +1376,23 @@ function OrdersPage({ orders, currency, onUpdate, onReviewPayment, busy }) {
   };
   const label = { confirmed: "Confirm order", ready: "Mark ready", completed: "Complete & record sale", cancelled: "Cancel order" };
   return <div className="page-content">
-    <PageHeading eyebrow={t("CUSTOMER SERVICE")} title={t("Customer orders")} description={t("Review customer requests, confirm availability, and record the sale when the order is collected.")} />
+    <PageHeading
+      eyebrow={t("CUSTOMER SERVICE")}
+      title={t("Customer orders")}
+      description={t("Review online requests, confirm stock and the final total, review transfer proof, and record the sale at pickup.")}
+      actions={<Button variant="outline" icon={RefreshCw} onClick={onRefresh} disabled={busy}>{t("Refresh orders")}</Button>}
+    />
     <section className="customer-order-list">
       {orders.map((order) => <article className="panel customer-order-card" key={order.id}>
         <div className="panel-heading"><div><h2>{order.customerName} · {order.id.slice(0, 8).toUpperCase()}</h2><p>{order.branchName} · {formatLocalDate(order.created_at, locale, true)}</p></div><span className={`status-pill ${order.status === "completed" ? "completed" : order.status === "cancelled" ? "voided" : "pending"}`}><i />{t(order.status)}</span></div>
+        <CustomerOrderProgress status={order.status} />
         {order.items.map((item, index) => <div className="stock-alert-row" key={`${order.id}-${index}`}><span className="stock-product"><strong>{item.product_name}</strong><small>{item.quantity} × {money(Number(item.unit_price), currency, locale)}</small></span><span className="stock-level"><strong>{money(Number(item.line_total), currency, locale)}</strong></span></div>)}
         <div className="customer-order-total"><span>{t("Estimated total")}</span><strong>{money(order.total, currency, locale)}</strong></div>
         {order.note && <p className="user-invite-note">{t("Customer note")}: {order.note}</p>}
         {order.payment_method && <p className="user-invite-note">{t("Customer payment preference")}: {t(({ cash: "Cash", card: "Card", mobile: "Mobile money", telebirr: "Telebirr", cbe: "CBE Birr" })[order.payment_method] || order.payment_method)}</p>}
-        <p className="user-invite-note">{t(({ awaiting_collection: "Payment due at collection", awaiting_reference: "Waiting for payment reference", reference_submitted: "Payment reference submitted; awaiting branch review", verified: "Transfer verified", rejected: "Payment reference rejected", paid: "Paid", refund_required: "Refund must be arranged manually" })[order.payment_status] || "Payment status")}</p>
+        <CustomerOrderPaymentStatus status={order.payment_status} />
         {order.payment_reference && <p className="user-invite-note">{t("Submitted reference")}: <strong>{order.payment_reference}</strong></p>}
+        {order.payment_proof_path && <CustomerPaymentProof path={order.payment_proof_path} />}
         {order.payment_status === "reference_submitted" && <div className="customer-order-actions">
           <Button disabled={busy} onClick={() => onReviewPayment(order.id, true)}>{t("Verify transfer")}</Button>
           <Button variant="outline" disabled={busy} onClick={() => onReviewPayment(order.id, false)}>{t("Reject reference")}</Button>
@@ -1105,7 +1404,21 @@ function OrdersPage({ orders, currency, onUpdate, onReviewPayment, busy }) {
           return <Button key={status} variant={status === "cancelled" ? "outline" : "primary"} disabled={busy || completionNeedsReview} title={completionNeedsReview ? t("Verify the transfer before completing this order.") : undefined} onClick={() => onUpdate(order.id, status, status === "completed" ? transfer ? order.payment_method : paymentMethod : null)}>{t(label[status])}</Button>;
         })}</div>}
       </article>)}
-      {!orders.length && <section className="panel"><p className="empty-note">{t("There are no customer orders for your branches.")}</p></section>}
+      {!orders.length && <section className="panel customer-orders-empty">
+        <div className="customer-orders-empty-heading">
+          <span><ClipboardCheck size={21} /></span>
+          <div>
+            <h2>{t(isAdmin ? "No customer orders are visible in this store yet." : "No customer orders are visible for your assigned branch yet.")}</h2>
+            <p>{t("An order appears here only after a customer submits it from the online store. Products left in the cart are not sent to staff.")}</p>
+          </div>
+        </div>
+        <ol className="customer-orders-empty-steps">
+          <li><span>1</span>{t("Customer chooses this store and an active pickup branch.")}</li>
+          <li><span>2</span>{t("Customer adds products and selects Send order request.")}</li>
+          <li><span>3</span>{t("Refresh this page. Staff confirm stock before any transfer payment.")}</li>
+        </ol>
+        <p className="customer-orders-empty-note"><Info size={15} />{t("Administrators can see requests for all active branches. Other staff can see requests for their assigned branch.")}</p>
+      </section>}
     </section>
   </div>;
 }
@@ -1391,7 +1704,7 @@ function InventoryTransferList({ transfers, branchId, profile, onTransferAction,
     || transfer.source_branch_id === branchId
     || transfer.destination_branch_id === branchId);
   return <section className="panel inventory-transfer-panel">
-    <div className="panel-heading"><div><h2>{t("Branch transfers")}</h2><p>{t("Track requests, dispatches, and arrivals between branches.")}</p></div><span className="transfer-count">{branchTransfers.length.toLocaleString(locale)}</span></div>
+    <div className="panel-heading"><div><h2>{t("Branch transfers")}</h2><p>{t("Review direct stock movements between branches.")}</p></div><span className="transfer-count">{branchTransfers.length.toLocaleString(locale)}</span></div>
     {branchTransfers.length > 0
       ? <div className="inventory-transfer-list">{branchTransfers.map((transfer) => {
         const canActAtSource = isAdmin || profile.branch_id === transfer.source_branch_id;
@@ -1404,13 +1717,13 @@ function InventoryTransferList({ transfers, branchId, profile, onTransferAction,
               ? [{ action: "receive", label: "Receive transfer", icon: Package }]
               : [];
         return <article className="inventory-transfer-card" key={transfer.id}>
-          <div className="inventory-transfer-route"><strong>{transfer.sourceBranchName}</strong><Truck size={16} aria-hidden="true" /><strong>{transfer.destinationBranchName}</strong><span className={`status-pill ${transfer.status === "dispatched" || transfer.status === "requested" ? "pending" : "completed"}`}><i />{t(({ requested: "Requested", approved: "Approved", dispatched: "In transit" })[transfer.status] || transfer.status)}</span></div>
+          <div className="inventory-transfer-route"><strong>{transfer.sourceBranchName}</strong><Truck size={16} aria-hidden="true" /><strong>{transfer.destinationBranchName}</strong><span className={`status-pill ${transfer.status === "dispatched" || transfer.status === "requested" ? "pending" : "completed"}`}><i />{t(({ requested: "Requested", approved: "Approved", dispatched: "In transit", received: "Received" })[transfer.status] || transfer.status)}</span></div>
           <p className="inventory-transfer-items">{transfer.items.map((item) => `${item.productName} × ${item.quantity.toLocaleString(locale)}`).join(", ")}</p>
           {transfer.notes && <p className="inventory-transfer-notes">{transfer.notes}</p>}
           <div className="inventory-transfer-footer"><small>{formatLocalDate(transfer.requested_at, locale, true)}</small>{actions.length > 0 && <div className="inventory-transfer-actions">{actions.map(({ action, label, icon }) => <Button key={action} variant={action === "reject" ? "outline" : "primary"} icon={icon} onClick={() => onTransferAction(transfer, action)} disabled={busy}>{t(label)}</Button>)}</div>}</div>
         </article>;
       })}</div>
-      : <p className="empty-note">{t("No active transfers for this branch.")}</p>}
+      : <p className="empty-note">{t("No transfers recorded for this branch.")}</p>}
   </section>;
 }
 
@@ -1472,9 +1785,9 @@ function TransferModal({ products, branches, transferBranches, transferBranchErr
         })}</div> : <p className="form-error" role="alert">{t("No available serialized phones were found at this branch.")}</p>}<small>{t("Selected phones")}: {quantity.toLocaleString(locale)}</small></section>
         : <label className="form-field"><span>{t("Quantity to transfer")}</span><input type="number" min="1" max={availableAtSource} step="1" required value={values.quantity} onChange={change("quantity")} disabled={!selectedProduct} /></label>}
       <label className="form-field"><span>{t("Transfer notes")} <small>({t("optional")})</small></span><textarea rows={3} maxLength={500} value={values.notes} onChange={change("notes")} /></label>
-      <p className="user-invite-note">{t("A transfer request must be approved and dispatched before the destination branch can receive stock.")}</p>
+      <p className="user-invite-note">{t("Transfers are immediate: source stock is deducted and destination stock is added together.")}</p>
       {error && <p className="form-error" role="alert">{t(error)}</p>}
-      <div className="modal-actions"><Button type="button" variant="outline" onClick={onClose} disabled={busy}>{t("Cancel")}</Button><Button type="submit" icon={Truck} disabled={busy || Boolean(transferBranchError) || !destinationBranches.length || serialLoading || Boolean(serialError) || !values.destinationBranchId || !selectedProduct || quantity < 1 || quantity > availableAtSource || (selectedProduct.is_serialized && quantity !== values.serialIds.length)}>{busy ? t("Saving...") : t("Request transfer")}</Button></div>
+      <div className="modal-actions"><Button type="button" variant="outline" onClick={onClose} disabled={busy}>{t("Cancel")}</Button><Button type="submit" icon={Truck} disabled={busy || Boolean(transferBranchError) || !destinationBranches.length || serialLoading || Boolean(serialError) || !values.destinationBranchId || !selectedProduct || quantity < 1 || quantity > availableAtSource || (selectedProduct.is_serialized && quantity !== values.serialIds.length)}>{busy ? t("Saving...") : t("Transfer now")}</Button></div>
     </form>
   </div>;
 }
@@ -2395,21 +2708,42 @@ function App() {
       });
   };
 
-  const runCustomerOperation = async (operation, successMessage) => {
+  const runCustomerOperation = async (operation, successMessage, verifyOrderVisibility = false) => {
     setBusy(true);
     setError("");
+    let result;
     try {
-      await operation();
-      const nextPortal = await loadCustomerPortal();
-      setCustomerPortal(nextPortal);
-      if (successMessage) notify(successMessage);
-      return true;
+      result = await operation();
     } catch (operationError) {
       setError(operationError.message || t("The operation failed. Please try again."));
+      setBusy(false);
       return false;
+    }
+    let orderVisible = true;
+    try {
+      const nextPortal = await loadCustomerPortal();
+      setCustomerPortal(nextPortal);
+      if (verifyOrderVisibility && typeof result === "string"
+        && !nextPortal.orders.some((order) => order.id === result)) {
+        orderVisible = false;
+        setError(t("Order {id} was accepted, but is not visible in order history. Do not send it again. Ask the administrator to apply migration 202612090003_customer_order_visibility_repair.sql.", {
+          id: result.slice(0, 8).toUpperCase(),
+        }));
+      }
+    } catch (refreshError) {
+      if (verifyOrderVisibility) orderVisible = false;
+      const refreshMessage = verifyOrderVisibility && typeof result === "string"
+        ? t("Order {id} was accepted, but order history could not be verified. Do not send it again. Refresh later or ask the administrator to check order visibility. {error}", {
+          id: result.slice(0, 8).toUpperCase(),
+          error: refreshError.message || "",
+        })
+        : `${t("Your update succeeded, but the account view could not be refreshed. Refresh the page to see the latest status.")} ${refreshError.message || ""}`.trim();
+      setError(refreshMessage);
     } finally {
       setBusy(false);
     }
+    if (successMessage && orderVisible) notify(successMessage);
+    return result || true;
   };
   const saveModal = (values) => {
     if (modal?.type === "customer") {
@@ -2441,7 +2775,7 @@ function App() {
         setError(t("Select a serial number for each phone being transferred."));
         return false;
       }
-      return runOperation(() => createInventoryTransfer(values), "Transfer request sent for approval.");
+      return runOperation(() => createInventoryTransfer(values), "Stock transferred successfully. Source stock was deducted and destination stock was added.");
     }
     if (modal?.type === "product") {
       if (!values.branchStocks?.length) {
@@ -2668,9 +3002,16 @@ function App() {
     onPlaceOrder={({ branchId: orderBranchId, items, note, paymentMethod }) => runCustomerOperation(
       () => createCustomerOrder({ branchId: orderBranchId, items, note, paymentMethod }),
       "Order request sent to the branch.",
+      true,
     )}
-    onSubmitPaymentReference={({ orderId, reference }) => runCustomerOperation(
-      () => submitCustomerOrderPaymentReference({ orderId, reference }),
+    onSubmitPaymentReference={({ orderId, reference, proofFile }) => runCustomerOperation(
+      () => submitCustomerOrderPaymentReference({
+        orderId,
+        reference,
+        proofFile,
+        customerId: customerPortal.customer.id,
+        organizationId: customerPortal.organization.id,
+      }),
       "Payment reference submitted for review.",
     )}
     onSaveProfile={(values) => runCustomerOperation(
@@ -2708,9 +3049,19 @@ function App() {
       allowedPages={allowedPages}
     />
     <main className="main-area">
-      <Topbar page={activePage} onMenu={() => setSidebarOpen(true)} query={globalSearch} setQuery={setGlobalSearch} profile={profile} />
-      {error && <div className="app-error" role="alert">{t(error)}</div>}
-      {activePage === "Dashboard" ? <Dashboard products={products} sales={sales} recentSales={recentSales} branches={branches} summary={summary} expenses={expenses} profile={profile} onNavigate={setPage} onViewAllSales={allowedPages.includes("Sales") ? viewAllSales : undefined} onVoidSale={profile.role === "admin" ? voidCompletedSale : undefined} onDeleteSale={profile.role === "admin" ? permanentlyDeleteSale : undefined} busy={busy} currency={organization.currency} branchId={branchId} branchInventoryError={branchInventoryError} />
+      <Topbar
+        page={activePage}
+        onMenu={() => setSidebarOpen(true)}
+        query={globalSearch}
+        setQuery={setGlobalSearch}
+        profile={profile}
+        orders={workspace.orders}
+        currency={organization.currency}
+        onViewOrders={allowedPages.includes("Orders") ? () => setPage("Orders") : undefined}
+        onRefreshNotifications={allowedPages.includes("Orders") ? () => runOperation(() => Promise.resolve(), "Notifications refreshed.") : undefined}
+      />
+      {error && !modal && <div className="app-error" role="alert">{t(error)}</div>}
+      {activePage === "Dashboard" ? <Dashboard products={products} sales={sales} recentSales={recentSales} branches={branches} summary={summary} expenses={expenses} orders={workspace.orders} profile={profile} onNavigate={setPage} onViewAllSales={allowedPages.includes("Sales") ? viewAllSales : undefined} onViewOrders={allowedPages.includes("Orders") ? () => setPage("Orders") : undefined} onVoidSale={profile.role === "admin" ? voidCompletedSale : undefined} onDeleteSale={profile.role === "admin" ? permanentlyDeleteSale : undefined} busy={busy} currency={organization.currency} branchId={branchId} branchInventoryError={branchInventoryError} />
         : activePage === "Inventory" ? <InventoryPage products={products} branches={branches} transfers={transfers} profile={profile} branchId={workspace.branchId} onBranchChange={setBranchId} onTransfer={() => {
           if (workspace.branchId === "all") {
             notify(t("Select a source branch before transferring stock."));
@@ -2727,7 +3078,7 @@ function App() {
           setModal({ type: "restock", record: product });
         }} currency={organization.currency} canRestock={canRestock} isAdmin={profile.role === "admin"} busy={busy} />
         : activePage === "Products" ? <ProductPage products={products} customers={customers} customerId={selectedCustomerId} setCustomerId={setSelectedCustomerId} branchId={branchId} onOpenModal={() => { setError(""); setModal({ type: "product" }); }} onUpdateProductImage={updateProductPhoto} onArchiveProduct={archiveCatalogProduct} cart={cart} addToCart={addToCart} removeFromCart={removeFromCart} updateCartUnitPrice={updateCartUnitPrice} onAddNewSaleProduct={addNewSaleProduct} onCheckout={checkout} searchQuery={globalSearch} taxRate={organization.tax_rate} currency={organization.currency} paymentMethod={paymentMethod} setPaymentMethod={setPaymentMethod} busy={busy} canSell={false} canManageProducts={canManageProducts} canArchiveProducts={profile.role === "admin"} />
-        : activePage === "Orders" ? <OrdersPage orders={workspace.orders} currency={organization.currency} onUpdate={updateOrder} onReviewPayment={reviewOrderPayment} busy={busy} />
+        : activePage === "Orders" ? <OrdersPage orders={workspace.orders} currency={organization.currency} onUpdate={updateOrder} onReviewPayment={reviewOrderPayment} onRefresh={() => runOperation(() => Promise.resolve(), "Orders refreshed.")} isAdmin={profile.role === "admin"} busy={busy} />
             : <GenericPage key={activePage} page={activePage} workspace={workspace} onOpenModal={openModal} onAssignBranch={(record) => { setError(""); setModal({ type: "assignBranch", record }); }} onEditMember={(record) => { setError(""); setModal({ type: "editUser", record }); }} onEditCustomer={(record) => { setError(""); setModal({ type: "editCustomer", record }); }} onDeleteCustomer={deleteCustomer} onVoidSale={profile.role === "admin" ? voidCompletedSale : undefined} onDeleteSale={profile.role === "admin" ? permanentlyDeleteSale : undefined} onSaveSettings={saveSettings} busy={busy} />}
     </main>
     <MobileNavigation page={activePage} onNavigate={setPage} allowedPages={allowedPages} />

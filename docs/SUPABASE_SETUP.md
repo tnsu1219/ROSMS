@@ -32,7 +32,12 @@
    `202612070002_branch_sale_stock_scope.sql`,
    `202612070003_branch_inventory_visibility.sql`,
    `202612070004_storefront_contact_details.sql`, and
-   `202612070005_customer_portal_profile_store_details.sql`.
+   `202612070005_customer_portal_profile_store_details.sql`, followed by
+   `202612080001_direct_inventory_transfers.sql`, followed by
+   `202612090001_customer_payment_proofs.sql`, followed by
+   `202612090002_customer_portal_profile_execute_grant.sql`, followed by
+   `202612090003_customer_order_visibility_repair.sql`, followed by
+   `202612090004_customer_order_rpc_rls_repair.sql`.
    For an existing project, apply only migrations that have not already run;
    do not rerun earlier migrations blindly. Apply migrations to the project
    used by both the frontend and Edge Function. The
@@ -43,6 +48,11 @@
    Settings page. Customers can submit transfer references, and branch staff
    must verify them before a transfer order can be completed. This is manual
    verification, not a live payment gateway integration.
+   The customer-payment-proofs migration lets customers attach a private
+   screenshot alongside the transfer reference after the branch confirms the
+   order. Authorized branch staff can view both pieces of evidence when
+   reviewing payment. It does not create a provider redirect or automatic
+   payment verification.
    The product-image migration creates the public `rodas-product-images`
    bucket used for catalog photos. Product images are public so customer
    browsers can display them; uploads, updates, and deletes are restricted to
@@ -69,16 +79,21 @@
    branch managers enter the actual opening quantity for each branch when
    registering a product. Sales still deduct stock only from the branch where
    the sale is completed.
-   On the Inventory page, **Transfer stock** sends units between branches.
-   The request must be approved and dispatched at the source before staff at
-   the destination can receive it; stock changes are recorded at dispatch and
-   receipt. Serialized phones require selecting their serial number or IMEI.
-   Apply `202612050002_inventory_transfer_branch_picker.sql` for the secure
-   destination-branch picker used by branch managers and inventory officers.
+   On the Inventory page, **Transfer stock** moves the quantity immediately
+   from the source branch to the destination in one database transaction. No
+   approval or receive step is needed. Serialized phones move with their
+   selected serial numbers or IMEIs. Apply
+   `202612050002_inventory_transfer_branch_picker.sql` for the secure
+   destination picker used by branch managers and inventory officers;
+   administrators can use their loaded branch list without it. Apply
+   `202612070003_branch_inventory_visibility.sql` for staff to see stock
+   balances across all branches (administrators have a direct-query fallback).
+   Apply `202612080001_direct_inventory_transfers.sql` for the atomic,
+   immediate transfer action.
    The restock-only stock-adjustments migration removes manual quantity
-   reductions and direct client writes to inventory. Stock can still decrease
-   at the source branch when a transfer is dispatched, and increases at the
-   destination when received; completed sales reduce only their own branch.
+   reductions and direct client writes to inventory. Transfers move stock
+   atomically between the selected source and destination; completed sales
+   reduce only their own branch.
    The branch-sale-stock-scope migration validates each cart item's combined
    quantity and ensures the sale deducts inventory and records stock movements
    only for the selected branch.
@@ -91,6 +106,19 @@
    The customer-portal-profile-store-details migration restores the store,
    currency, payment-account, and preferred-branch fields returned by the
    customer profile RPC. Apply it after `202612030001_customer_preferred_branch.sql`.
+   The customer-portal-profile-execute-grant migration restores RPC access for
+   signed-in customer accounts while continuing to block anonymous access. Run
+   it if the portal reports permission denied for
+   `get_customer_portal_profile`.
+   The customer-order-visibility-repair migration restores read access to a
+   customer's own submitted orders and items, and to orders at active branches
+   accessible to the signed-in staff member. Apply it to the same Supabase
+   project used by the customer storefront and staff dashboard if a successful
+   order submission is missing from either order history.
+   The customer-order-RPC-RLS-repair migration restores the privileged owner of
+   the validated order-creation function without granting customers direct
+   insert access to order tables. Apply it if order submission reports a
+   row-level security violation.
    The files are in `database/migrations/`, not the Supabase CLI's default
    migration folder. In the dashboard SQL Editor, open each missing file and
    run its full contents in filename order. Deploying the Edge Function does

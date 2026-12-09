@@ -89,6 +89,17 @@ function getProductImageUrl(imagePath) {
   return supabase.storage.from("rodas-product-images").getPublicUrl(imagePath).data.publicUrl;
 }
 
+export async function getCustomerOrderPaymentProofUrl(proofPath) {
+  if (!proofPath) {
+    throw new Error("The payment screenshot is not linked to this order.");
+  }
+  const result = await supabase.storage
+    .from("customer-payment-proofs")
+    .createSignedUrl(proofPath, 3600);
+  if (result.error) throw result.error;
+  return result.data.signedUrl;
+}
+
 async function uploadProductImage(organizationId, imageFile) {
   const extensionByType = {
     "image/jpeg": "jpg",
@@ -285,6 +296,9 @@ export async function loadWorkspace(userId, requestedBranchId) {
     throw new Error("No accessible branch is available for this account.");
   }
   const branchIds = allBranches ? branches.map((branch) => branch.id) : [branchId];
+  const customerOrderBranchIds = profile.role === "admin"
+    ? branches.map((branch) => branch.id)
+    : branchIds;
   const transferBranchListQuery = ["admin", "manager", "inventory_officer"].includes(profile.role)
     ? supabase.rpc("list_inventory_transfer_branches")
     : Promise.resolve({ data: branches, error: null });
@@ -298,7 +312,7 @@ export async function loadWorkspace(userId, requestedBranchId) {
     : null;
   const recentInventoryQuery = profile.role === "admin" && !allBranches
     ? fetchAllRows(() => supabase.from("inventory")
-      .select("branch_id, product_id, quantity")
+      .select("branch_id, product_id, quantity, reorder_level")
       .in("branch_id", branches.map((branch) => branch.id))
       .order("branch_id")
       .order("product_id"))
@@ -337,15 +351,16 @@ export async function loadWorkspace(userId, requestedBranchId) {
     loadTeamMembers(profile, userId),
     fetchAllRows(() => supabase.from("customers").select("id, name, email, phone, address, notes, branch_id, auth_user_id").order("name").order("id")),
     listCustomerOrders(
-      "id, customer_id, branch_id, status, note, subtotal, tax, total, sales_id, payment_method, payment_status, payment_reference, created_at",
-      { branchIds, all: true },
+      "id, customer_id, branch_id, status, note, subtotal, tax, total, sales_id, payment_method, payment_status, payment_reference, payment_proof_path, created_at",
+      { branchIds: customerOrderBranchIds, all: true },
     ),
     recentSalesQuery || Promise.resolve(null),
     recentInventoryQuery || Promise.resolve(null),
-    fetchAllRows(() => supabase.from("inventory_transfers")
+    supabase.from("inventory_transfers")
       .select("id, source_branch_id, destination_branch_id, status, notes, requested_at")
-      .in("status", ["requested", "approved", "dispatched"])
-      .order("requested_at", { ascending: false })),
+      .in("status", ["requested", "approved", "dispatched", "received"])
+      .order("requested_at", { ascending: false })
+      .limit(100),
     transferBranchListQuery,
     supabase.rpc("list_branch_inventory"),
   ]);
@@ -356,11 +371,15 @@ export async function loadWorkspace(userId, requestedBranchId) {
   const rawOrders = unwrap(ordersResult);
   const rawSales = unwrap(salesResult);
   const rawTransfers = unwrap(transfersResult);
+  const rawProducts = unwrap(productsResult);
+  const recentInventory = recentInventoryResult ? unwrap(recentInventoryResult) : inventory;
   let transferBranches = branches;
   let transferBranchError = "";
   if (transferBranchesResult.error) {
     if (/Could not find the function|list_inventory_transfer_branches.*schema cache/i.test(transferBranchesResult.error.message || "")) {
-      transferBranchError = "Apply database migration 202612050002_inventory_transfer_branch_picker.sql to this Supabase project before using branch transfers.";
+      if (profile.role !== "admin") {
+        transferBranchError = "Apply database migration 202612050002_inventory_transfer_branch_picker.sql to this Supabase project before using branch transfers.";
+      }
     } else {
       throw transferBranchesResult.error;
     }
@@ -373,7 +392,24 @@ export async function loadWorkspace(userId, requestedBranchId) {
   let branchInventoryError = "";
   if (branchInventoryResult.error) {
     if (/Could not find the function|list_branch_inventory.*schema cache|function .*list_branch_inventory.*does not exist/i.test(branchInventoryResult.error.message || "")) {
-      branchInventoryError = "Apply database migration 202612070003_branch_inventory_visibility.sql to this Supabase project to see stock balances across all branches.";
+      if (profile.role === "admin") {
+        const inventoryByBranchProduct = new Map(recentInventory.map((row) => [
+          `${row.branch_id}:${row.product_id}`,
+          row,
+        ]));
+        branchInventory = branches.flatMap((branch) => rawProducts.map((product) => {
+          const row = inventoryByBranchProduct.get(`${branch.id}:${product.id}`);
+          return {
+            branch_id: branch.id,
+            branch_name: branch.name,
+            product_id: product.id,
+            quantity: Number(row?.quantity || 0),
+            reorder_level: Number(row?.reorder_level ?? 15),
+          };
+        }));
+      } else {
+        branchInventoryError = "Apply database migration 202612070003_branch_inventory_visibility.sql to this Supabase project to see stock balances across all branches. This notice is about visibility; it is not a transfer failure.";
+      }
     } else {
       throw branchInventoryResult.error;
     }
@@ -383,7 +419,6 @@ export async function loadWorkspace(userId, requestedBranchId) {
     throw new Error("The database did not return branch inventory balances.");
   }
   const rawRecentSales = recentSalesResult ? unwrap(recentSalesResult) : rawSales.slice(0, 100);
-  const recentInventory = recentInventoryResult ? unwrap(recentInventoryResult) : inventory;
   const allRawSales = rawRecentSales;
   const inventoryByBranchProduct = new Map(
     [...inventory, ...recentInventory].map((row) => [`${row.branch_id}:${row.product_id}`, Number(row.quantity)]),
@@ -465,7 +500,7 @@ export async function loadWorkspace(userId, requestedBranchId) {
     stockRows.push(row);
     branchStockByProduct.set(row.product_id, stockRows);
   });
-  const products = unwrap(productsResult).map((product) => {
+  const products = rawProducts.map((product) => {
     const allStockRows = branchStockByProduct.get(product.id) || [];
     const stockRows = branchInventoryError
       ? stockByProduct.get(product.id) || []
@@ -612,15 +647,17 @@ export async function createInventoryTransfer({ sourceBranchId, destinationBranc
   if (!Array.isArray(serialIds) || new Set(serialIds).size !== serialIds.length) {
     throw new Error("Serialized units must be selected only once.");
   }
-  const { data, error } = await supabase.rpc("create_inventory_transfer", {
+  const { data, error } = await supabase.rpc("transfer_inventory_stock", {
     p_source_branch_id: sourceBranchId,
     p_destination_branch_id: destinationBranchId,
-    p_items: [{ product_id: productId, quantity, serial_ids: serialIds }],
+    p_product_id: productId,
+    p_quantity: quantity,
+    p_serial_ids: serialIds,
     p_notes: notes?.trim() || null,
   });
   if (error) {
-    if (/Could not find the function|create_inventory_transfer.*schema cache/i.test(error.message || "")) {
-      throw new Error("Apply database migration 202611180001_inventory_foundations.sql to this Supabase project before using branch transfers.");
+    if (/Could not find the function|transfer_inventory_stock.*schema cache/i.test(error.message || "")) {
+      throw new Error("Apply database migration 202612080001_direct_inventory_transfers.sql to this Supabase project before transferring stock.");
     }
     throw error;
   }
@@ -963,7 +1000,7 @@ export async function loadCustomerPortal() {
     supabase.from("products").select("id, sku").eq("organization_id", customer.organization_id).eq("active", true),
     loadCustomerStoreDetails(customer.organization_id),
     listCustomerOrders(
-      "id, customer_id, branch_id, status, note, subtotal, tax, total, sales_id, payment_method, payment_status, payment_reference, created_at",
+      "id, customer_id, branch_id, status, note, subtotal, tax, total, sales_id, payment_method, payment_status, payment_reference, payment_proof_path, created_at",
       { customerId: customer.id, limit: 100 },
     ),
     supabase.from("sales").select("id, receipt_number, branch_id, customer_name, payment_method, subtotal, tax, total, status, created_at").eq("customer_id", customer.id).order("created_at", { ascending: false }).limit(100),
@@ -1097,6 +1134,9 @@ export async function createCustomerOrder({ branchId, items, note, paymentMethod
   const withPaymentMethod = await supabase.rpc("create_customer_order", parameters);
   if (!withPaymentMethod.error) return unwrap(withPaymentMethod);
   const paymentError = `${withPaymentMethod.error.message || ""} ${withPaymentMethod.error.details || ""}`;
+  if (/new row violates row-level security policy/i.test(paymentError)) {
+    throw new Error("Supabase blocked saving this order. Apply migration 202612090004_customer_order_rpc_rls_repair.sql to this project, then retry the order.");
+  }
   if (!/Could not find the function|function .*create_customer_order.*does not exist|p_payment_method/i.test(paymentError)) {
     throw withPaymentMethod.error;
   }
@@ -1111,11 +1151,44 @@ export async function createCustomerOrder({ branchId, items, note, paymentMethod
   }));
 }
 
-export async function submitCustomerOrderPaymentReference({ orderId, reference }) {
-  return unwrap(await supabase.rpc("submit_customer_order_payment_reference", {
-    p_order_id: orderId,
-    p_reference: reference,
-  }));
+export async function submitCustomerOrderPaymentReference({ orderId, reference, proofFile, customerId, organizationId }) {
+  const extensionByType = {
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+  };
+  const extension = extensionByType[proofFile?.type];
+  if (!extension) {
+    throw new Error("Choose a JPG, PNG, or WebP payment screenshot.");
+  }
+  if (proofFile.size > 5 * 1024 * 1024) {
+    throw new Error("Payment screenshots must be 5 MB or smaller.");
+  }
+  if (!customerId || !organizationId || !orderId) {
+    throw new Error("The payment screenshot could not be linked to this order.");
+  }
+
+  const proofPath = `${organizationId}/${customerId}/${orderId}/${crypto.randomUUID()}.${extension}`;
+  const storage = supabase.storage.from("customer-payment-proofs");
+  const uploadResult = await storage.upload(proofPath, proofFile, {
+    contentType: proofFile.type,
+    upsert: false,
+  });
+  if (uploadResult.error) throw uploadResult.error;
+
+  try {
+    return unwrap(await supabase.rpc("submit_customer_order_payment_reference", {
+      p_order_id: orderId,
+      p_reference: reference,
+      p_proof_path: proofPath,
+    }));
+  } catch (submitError) {
+    const cleanupResult = await storage.remove([proofPath]);
+    if (cleanupResult.error) {
+      throw new Error(`${submitError.message || "Payment proof submission failed."} The uploaded screenshot could not be cleaned up: ${cleanupResult.error.message}`);
+    }
+    throw submitError;
+  }
 }
 
 export async function reviewCustomerOrderPayment({ orderId, approved }) {
