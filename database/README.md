@@ -41,6 +41,8 @@ Apply these files in filename order in the Supabase SQL Editor or through the Su
 35. `202612090004_customer_order_rpc_rls_repair.sql`
 36. `202612100001_customer_portal_order_history.sql`
 37. `202612100002_customer_order_staff_visibility_repair.sql`
+38. `202612100003_customer_payment_reference_ambiguity_fix.sql`
+39. `202612100004_direct_inventory_transfer_serial_ambiguity_fix.sql`
 
 Apply the migrations in order to the same Supabase project used by the
 frontend. If **Add User** reports that Supabase could not create a staff
@@ -190,6 +192,14 @@ customer identity helpers and the row-level security policies required for
 customers and authorized staff to read their own orders and accessible branch
 orders. Apply it if the order tables have RLS enabled but no customer/staff
 read policies.
+
+The customer-payment-reference-ambiguity-fix migration renames the local
+customer identity variable in the payment-reference RPC to prevent an
+ambiguous-column error during transfer payment submission.
+
+The direct-inventory-transfer-serial-ambiguity-fix migration removes the
+ambiguous `serial_id` reference in the secured stock-transfer RPC. Apply it if
+a product transfer fails with `column reference "serial_id" is ambiguous`.
 
 The customer-payment-reference-ambiguity-fix migration updates the payment
 reference submission RPC to use an unambiguous customer identity variable.
