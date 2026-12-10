@@ -39,6 +39,8 @@ Apply these files in filename order in the Supabase SQL Editor or through the Su
 33. `202612090002_customer_portal_profile_execute_grant.sql`
 34. `202612090003_customer_order_visibility_repair.sql`
 35. `202612090004_customer_order_rpc_rls_repair.sql`
+36. `202612100001_customer_portal_order_history.sql`
+37. `202612100002_customer_order_staff_visibility_repair.sql`
 
 Apply the migrations in order to the same Supabase project used by the
 frontend. If **Add User** reports that Supabase could not create a staff
@@ -177,3 +179,19 @@ The customer-order-RPC-RLS-repair migration restores the `postgres` owner on
 the security-definer customer order RPC, allowing its validated transaction to
 write order and item rows without granting customers direct table-insert access.
 Apply it if order submission fails with a row-level security error.
+
+The customer-portal-order-history migration adds a signed-in-customer-only
+function to load that customer's orders and line items. The portal uses it
+instead of relying on direct order-table reads, so a successful order remains
+visible even when the project's customer-order read policies are stale.
+
+The customer-order-staff-visibility-repair migration restores the signed-in
+customer identity helpers and the row-level security policies required for
+customers and authorized staff to read their own orders and accessible branch
+orders. Apply it if the order tables have RLS enabled but no customer/staff
+read policies.
+
+The customer-payment-reference-ambiguity-fix migration updates the payment
+reference submission RPC to use an unambiguous customer identity variable.
+Apply it if customers see `column reference "customer_id" is ambiguous` while
+submitting a Telebirr or CBE Birr payment reference.

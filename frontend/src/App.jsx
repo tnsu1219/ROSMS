@@ -2650,25 +2650,72 @@ function App() {
     };
   }, [session?.user?.id, session?.user?.user_metadata?.account_type, branchId, busy, loading]);
 
+  useEffect(() => {
+    if (!session?.user?.id) return undefined;
+    let active = true;
+    let debounceId = null;
+
+    const refreshOnOrderChange = () => {
+      if (!active || busy || loading) return;
+      window.clearTimeout(debounceId);
+      debounceId = window.setTimeout(async () => {
+        try {
+          if (session.user.user_metadata?.account_type === "customer") {
+            const nextPortal = await loadCustomerPortal();
+            if (active) setCustomerPortal(nextPortal);
+          } else {
+            const nextWorkspace = await loadWorkspace(session.user.id, branchId);
+            if (!active) return;
+            nextWorkspace.profile.organization_name = nextWorkspace.organization.name;
+            setWorkspace(nextWorkspace);
+          }
+        } catch (refreshError) {
+          if (active) setError(refreshError.message || "Unable to refresh the latest order updates.");
+        }
+      }, 300);
+    };
+
+    const channel = supabase
+      .channel(`customer-order-live-${session.user.id}`)
+      .on("postgres_changes", { event: "*", schema: "public", table: "customer_orders" }, refreshOnOrderChange)
+      .on("postgres_changes", { event: "*", schema: "public", table: "customer_order_items" }, refreshOnOrderChange)
+      .subscribe();
+
+    return () => {
+      active = false;
+      window.clearTimeout(debounceId);
+      supabase.removeChannel(channel);
+    };
+  }, [session?.user?.id, session?.user?.user_metadata?.account_type, branchId, busy, loading]);
+
   const runOperation = async (operation, successMessage, refreshBranchId = branchId) => {
     setBusy(true);
     setError("");
+    let result;
     try {
-      const result = await operation();
+      result = await operation();
+    } catch (operationError) {
+      setError(operationError.message || "The operation failed. Please try again.");
+      setBusy(false);
+      return false;
+    }
+
+    setModal(null);
+    if (successMessage) notify(typeof successMessage === "function" ? successMessage(result) : successMessage);
+    try {
       const nextWorkspace = await loadWorkspace(session.user.id, refreshBranchId);
       nextWorkspace.profile.organization_name = nextWorkspace.organization.name;
       setWorkspace(nextWorkspace);
       setBranchId(nextWorkspace.branchId);
       setError("");
-      setModal(null);
-      if (successMessage) notify(typeof successMessage === "function" ? successMessage(result) : successMessage);
-      return true;
-    } catch (operationError) {
-      setError(operationError.message || "The operation failed. Please try again.");
-      return false;
+    } catch (refreshError) {
+      setError(t("The operation completed successfully, but the workspace could not refresh. Do not submit it again. Refresh the page to see the saved changes. {error}", {
+        error: refreshError.message || "",
+      }));
     } finally {
       setBusy(false);
     }
+    return true;
   };
 
   const addToCart = (product) => {
@@ -2726,7 +2773,7 @@ function App() {
       if (verifyOrderVisibility && typeof result === "string"
         && !nextPortal.orders.some((order) => order.id === result)) {
         orderVisible = false;
-        setError(t("Order {id} was accepted, but is not visible in order history. Do not send it again. Ask the administrator to apply migration 202612090003_customer_order_visibility_repair.sql.", {
+        setError(t("Order {id} was accepted, but is not visible in order history. Do not send it again. Ask the administrator to apply migration 202612100001_customer_portal_order_history.sql.", {
           id: result.slice(0, 8).toUpperCase(),
         }));
       }

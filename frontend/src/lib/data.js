@@ -181,6 +181,37 @@ async function listCustomerOrders(columns, filters = {}) {
   );
 }
 
+async function loadCustomerPortalOrders(customerId) {
+  const result = await supabase.rpc("list_customer_portal_orders");
+  if (result.error) {
+    if (/Could not find the function|function .*list_customer_portal_orders.*schema cache/i.test(result.error.message || "")) {
+      const legacyResult = await listCustomerOrders(
+        "id, customer_id, branch_id, status, note, subtotal, tax, total, sales_id, payment_method, payment_status, payment_reference, payment_proof_path, created_at",
+        { customerId, limit: 100 },
+      );
+      const legacyOrders = unwrap(legacyResult);
+      const orderIds = legacyOrders.map((order) => order.id);
+      const legacyItemsResult = orderIds.length
+        ? await supabase.from("customer_order_items")
+          .select("order_id, product_name, quantity, unit_price, line_total")
+          .in("order_id", orderIds)
+        : { data: [], error: null };
+      const itemsByOrderId = new Map();
+      unwrap(legacyItemsResult).forEach((item) => {
+        const items = itemsByOrderId.get(item.order_id) || [];
+        items.push(item);
+        itemsByOrderId.set(item.order_id, items);
+      });
+      return legacyOrders.map((order) => ({
+        ...order,
+        items: itemsByOrderId.get(order.id) || [],
+      }));
+    }
+    throw result.error;
+  }
+  return result.data || [];
+}
+
 async function teamRequest(body) {
   const isPublicAction = ["confirm-login", "customer-signup"].includes(body.action);
   let headers;
@@ -994,15 +1025,12 @@ export async function loadCustomerPortal() {
   if (!customer) {
     throw new Error("The customer profile could not be loaded for this sign-in.");
   }
-  const [storefront, branchAddressesResult, productsResult, publicContact, ordersResult, salesResult] = await Promise.all([
+  const [storefront, branchAddressesResult, productsResult, publicContact, orderHistoryResult, salesResult] = await Promise.all([
     loadCustomerStorefront(customer.organization_id),
     supabase.from("branches").select("id, address").eq("organization_id", customer.organization_id).eq("active", true),
     supabase.from("products").select("id, sku").eq("organization_id", customer.organization_id).eq("active", true),
     loadCustomerStoreDetails(customer.organization_id),
-    listCustomerOrders(
-      "id, customer_id, branch_id, status, note, subtotal, tax, total, sales_id, payment_method, payment_status, payment_reference, payment_proof_path, created_at",
-      { customerId: customer.id, limit: 100 },
-    ),
+    loadCustomerPortalOrders(customer.id),
     supabase.from("sales").select("id, receipt_number, branch_id, customer_name, payment_method, subtotal, tax, total, status, created_at").eq("customer_id", customer.id).order("created_at", { ascending: false }).limit(100),
   ]);
   const organizationName = customer.organization_name || publicContact.name || storefront.organization?.name;
@@ -1027,7 +1055,6 @@ export async function loadCustomerPortal() {
     ...branch,
     address: branchAddresses.get(branch.id) || "",
   }));
-  const rawOrders = unwrap(ordersResult);
   const salesRows = unwrap(salesResult);
   const branchNames = new Map(branches.map((branch) => [branch.id, branch.name]));
   const skuByProduct = new Map(unwrap(productsResult).map((product) => [product.id, product.sku]));
@@ -1036,26 +1063,14 @@ export async function loadCustomerPortal() {
     sku: skuByProduct.get(product.id) || "",
   }));
 
-  const orderIds = rawOrders.map((order) => order.id);
   const saleIds = salesRows.map((sale) => sale.id);
-  const [orderItemsResult, saleItemsResult] = await Promise.all([
-    orderIds.length
-      ? supabase.from("customer_order_items").select("order_id, product_name, quantity, unit_price, line_total").in("order_id", orderIds)
-      : Promise.resolve({ data: [], error: null }),
-    saleIds.length
-      ? fetchSaleItemRows((columns) => supabase.from("sale_items")
-        .select(columns.includes("product_name")
-          ? "id, sale_id, product_id, product_name, quantity, unit_price, unit_cost, line_total, product:products(name, sku, category, brand, model, color, storage_gb)"
-          : "id, sale_id, product_id, quantity, unit_price, unit_cost, line_total, product:products(name, sku, category, brand, model, color, storage_gb)")
-        .in("sale_id", saleIds))
-      : Promise.resolve({ data: [], error: null }),
-  ]);
-  const orderItemsById = new Map();
-  unwrap(orderItemsResult).forEach((item) => {
-    const items = orderItemsById.get(item.order_id) || [];
-    items.push(item);
-    orderItemsById.set(item.order_id, items);
-  });
+  const saleItemsResult = saleIds.length
+    ? await fetchSaleItemRows((columns) => supabase.from("sale_items")
+      .select(columns.includes("product_name")
+        ? "id, sale_id, product_id, product_name, quantity, unit_price, unit_cost, line_total, product:products(name, sku, category, brand, model, color, storage_gb)"
+        : "id, sale_id, product_id, quantity, unit_price, unit_cost, line_total, product:products(name, sku, category, brand, model, color, storage_gb)")
+      .in("sale_id", saleIds))
+    : { data: [], error: null };
   const saleItemsById = new Map();
   unwrap(saleItemsResult).forEach((item) => {
     const items = saleItemsById.get(item.sale_id) || [];
@@ -1067,13 +1082,13 @@ export async function loadCustomerPortal() {
     organization,
     branches,
     products,
-    orders: rawOrders.map((order) => ({
+    orders: orderHistoryResult.map((order) => ({
       ...order,
       subtotal: Number(order.subtotal),
       tax: Number(order.tax),
       total: Number(order.total),
       branchName: branchNames.get(order.branch_id) || "Branch",
-      items: orderItemsById.get(order.id) || [],
+      items: order.items || [],
     })),
     purchases: salesRows.map((sale) => ({
       ...sale,
